@@ -99,6 +99,19 @@ interface CacheInfo {
   files: { name: string; relativePath: string; size: number; modifiedAt: string }[];
 }
 
+interface SpriteGenerationProgress {
+  total: number;
+  completed: number;
+  currentLabel: string | null;
+  completedLabels: string[];
+}
+
+interface CancelledGenerationSummary {
+  completed: number;
+  total: number;
+  remaining: number;
+}
+
 // Get bounding box of non-transparent pixels in image data
 function getContentBounds(ctx: CanvasRenderingContext2D, width: number, height: number): BoundingBox {
   const imageData = ctx.getImageData(0, 0, width, height);
@@ -162,6 +175,9 @@ export default function Home() {
   const [stylePreview, setStylePreview] = useState<{ label: string; src: string } | null>(null);
   const [floatingPreview, setFloatingPreview] = useState<FloatingPreview | null>(null);
   const [regeneratingCharacterStyleId, setRegeneratingCharacterStyleId] = useState<VisualStyleId | null>(null);
+  const [spriteGenerationProgress, setSpriteGenerationProgress] = useState<SpriteGenerationProgress | null>(null);
+  const [showCancelGenerationConfirm, setShowCancelGenerationConfirm] = useState(false);
+  const [cancelledGenerationSummary, setCancelledGenerationSummary] = useState<CancelledGenerationSummary | null>(null);
 
   // Per-sprite manual scale multipliers for the sandbox
   const [sideScrollerScales, setSideScrollerScales] = useState(DEFAULT_SIDE_SCROLLER_SCALES);
@@ -289,6 +305,12 @@ export default function Home() {
     : imageModel === "gpt-image-2"
     ? `GPT-Image-2 (${gptImageQuality})`
     : "Nano Banana Pro";
+  const spriteGenerationCancelledRef = useRef(false);
+  const spriteGenerationControllerRef = useRef<AbortController | null>(null);
+  const pendingSideTypesRef = useRef<Array<"walk" | "jump" | "attack" | "idle">>([]);
+  const generatedSideResultsRef = useRef<Partial<Record<"walk" | "jump" | "attack" | "idle", string>>>({});
+  const pendingIsoTypesRef = useRef<string[]>([]);
+  const generatedIsoResultsRef = useRef<Record<string, string>>({});
 
   // Initialize walk divider positions when grid changes
   useEffect(() => {
@@ -643,6 +665,87 @@ export default function Home() {
     }
   };
 
+  const isAbortLikeError = (error: unknown) =>
+    error instanceof DOMException && error.name === "AbortError";
+
+  const beginSpriteGenerationProgress = (labels: string[]) => {
+    setSpriteGenerationProgress({
+      total: labels.length,
+      completed: 0,
+      currentLabel: labels[0] || null,
+      completedLabels: [],
+    });
+  };
+
+  const advanceSpriteGenerationProgress = (label: string, nextLabel: string | null) => {
+    setSpriteGenerationProgress((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        completed: prev.completed + 1,
+        currentLabel: nextLabel,
+        completedLabels: [...prev.completedLabels, label],
+      };
+    });
+  };
+
+  const finishSpriteGenerationProgress = () => {
+    setSpriteGenerationProgress(null);
+  };
+
+  const commitSideSprites = (results: Partial<Record<"walk" | "jump" | "attack" | "idle", string>>) => {
+    if (results.walk) setWalkSpriteSheetUrl(results.walk);
+    if (results.jump) setJumpSpriteSheetUrl(results.jump);
+    if (results.attack) setAttackSpriteSheetUrl(results.attack);
+    if (results.idle) setIdleSpriteSheetUrl(results.idle);
+  };
+
+  const commitIsoSprites = (results: Record<string, string>) => {
+    if (results["walk-down"]) setWalkSpriteSheetUrl(results["walk-down"]);
+    if (results["walk-up"]) setJumpSpriteSheetUrl(results["walk-up"]);
+    if (results["walk-side"]) {
+      setAttackSpriteSheetUrl(results["walk-side"]);
+      setIdleSpriteSheetUrl(results["walk-side"]);
+    }
+    if (results["attack-down"]) setIsoAttackDownUrl(results["attack-down"]);
+    if (results["attack-up"]) setIsoAttackUpUrl(results["attack-up"]);
+    if (results["attack-side"]) setIsoAttackSideUrl(results["attack-side"]);
+    if (results["idle-iso"]) setIsoIdleUrl(results["idle-iso"]);
+  };
+
+  const generateSpriteAsset = async ({
+    type,
+    label,
+    referenceImageUrls,
+  }: {
+    type: string;
+    label: string;
+    referenceImageUrls?: string[];
+  }) => {
+    const controller = new AbortController();
+    spriteGenerationControllerRef.current = controller;
+    const response = await fetch("/api/generate-sprite-sheet", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        characterImageUrl: characterSourceImageUrl,
+        type,
+        referenceImageUrls,
+        imageModel,
+        gptImageQuality,
+        visualStyleId,
+        customVisualStyle,
+      }),
+    });
+
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || `Failed to generate ${label}`);
+    }
+    return data.imageUrl as string;
+  };
+
   const toggleVisualStyleCandidate = (styleId: VisualStyleId) => {
     setSelectedVisualStyleIds((prev) => {
       if (prev.includes(styleId)) {
@@ -774,132 +877,225 @@ export default function Home() {
     if (!characterSourceImageUrl) return;
 
     setError(null);
+    setCancelledGenerationSummary(null);
+    spriteGenerationCancelledRef.current = false;
+    pendingSideTypesRef.current = [];
+    generatedSideResultsRef.current = {};
+    pendingIsoTypesRef.current = [];
+    generatedIsoResultsRef.current = {};
     setIsGeneratingSpriteSheet(true);
 
     try {
       if (gameMode === "isometric") {
-        // Phase 1: Generate 3 walk directions + attack-down + idle in parallel
-        const [downResponse, upResponse, sideResponse, atkDownResponse, idleIsoResponse] = await Promise.all([
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "walk-down", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "walk-up", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "walk-side", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "attack-down", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "idle-iso", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-        ]);
+        const tasks = [
+          { key: "walk-down", label: "Walk Down" },
+          { key: "walk-up", label: "Walk Up" },
+          { key: "walk-side", label: "Walk Side" },
+          { key: "attack-down", label: "Attack Down" },
+          { key: "idle-iso", label: "Idle" },
+          { key: "attack-up", label: "Attack Up" },
+          { key: "attack-side", label: "Attack Side" },
+        ] as const;
+        pendingIsoTypesRef.current = tasks.map((task) => task.key);
+        beginSpriteGenerationProgress(tasks.map((task) => task.label));
 
-        const downData = await downResponse.json();
-        const upData = await upResponse.json();
-        const sideData = await sideResponse.json();
-        const atkDownData = await atkDownResponse.json();
-        const idleIsoData = await idleIsoResponse.json();
-
-        if (!downResponse.ok) throw new Error(downData.error || "Failed to generate walk-down sprite sheet");
-        if (!upResponse.ok) throw new Error(upData.error || "Failed to generate walk-up sprite sheet");
-        if (!sideResponse.ok) throw new Error(sideData.error || "Failed to generate walk-side sprite sheet");
-        if (!atkDownResponse.ok) throw new Error(atkDownData.error || "Failed to generate attack-down sprite sheet");
-        if (!idleIsoResponse.ok) throw new Error(idleIsoData.error || "Failed to generate idle sprite sheet");
-
-        // Walk slots: walk=down, jump=up, attack=side(left), idle=side(right, flipped in sandbox)
-        setWalkSpriteSheetUrl(downData.imageUrl);
-        setJumpSpriteSheetUrl(upData.imageUrl);
-        setAttackSpriteSheetUrl(sideData.imageUrl);
-        setIdleSpriteSheetUrl(sideData.imageUrl);
-        setIsoAttackDownUrl(atkDownData.imageUrl);
-        setIsoIdleUrl(idleIsoData.imageUrl);
-
-        // Phase 2: Generate attack-up and attack-side using attack-down as reference for consistency
-        const [atkUpResponse, atkSideResponse] = await Promise.all([
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "attack-up", referenceImageUrls: [atkDownData.imageUrl], imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "attack-side", referenceImageUrls: [atkDownData.imageUrl], imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-        ]);
-
-        const atkUpData = await atkUpResponse.json();
-        const atkSideData = await atkSideResponse.json();
-
-        if (!atkUpResponse.ok) throw new Error(atkUpData.error || "Failed to generate attack-up sprite sheet");
-        if (!atkSideResponse.ok) throw new Error(atkSideData.error || "Failed to generate attack-side sprite sheet");
-
-        setIsoAttackUpUrl(atkUpData.imageUrl);
-        setIsoAttackSideUrl(atkSideData.imageUrl);
+        const generatedResults: Record<string, string> = {};
+        for (let index = 0; index < tasks.length; index += 1) {
+          if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+          const task = tasks[index];
+          const refs =
+            task.key === "attack-up" || task.key === "attack-side"
+              ? generatedResults["attack-down"]
+                ? [generatedResults["attack-down"]]
+                : undefined
+              : undefined;
+          const imageUrl = await generateSpriteAsset({
+            type: task.key,
+            label: task.label,
+            referenceImageUrls: refs,
+          });
+          generatedResults[task.key] = imageUrl;
+          generatedIsoResultsRef.current = { ...generatedResults };
+          pendingIsoTypesRef.current = tasks.slice(index + 1).map((item) => item.key);
+          advanceSpriteGenerationProgress(task.label, tasks[index + 1]?.label || null);
+        }
+        commitIsoSprites(generatedResults);
       } else {
-        // Side-scroller: generate all 4 types
-        const [walkResponse, jumpResponse, attackResponse, idleResponse] = await Promise.all([
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "walk", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "jump", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "attack", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-          fetch("/api/generate-sprite-sheet", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "idle", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
-          }),
-        ]);
+        const labels = ["Walk", "Jump", "Attack", "Idle"];
+        pendingSideTypesRef.current = ["walk", "jump", "attack", "idle"];
+        beginSpriteGenerationProgress(labels);
 
-        const walkData = await walkResponse.json();
-        const jumpData = await jumpResponse.json();
-        const attackData = await attackResponse.json();
-        const idleData = await idleResponse.json();
+        const walkResult = await generateSpriteAsset({ type: "walk", label: "Walk" });
+        setWalkSpriteSheetUrl(walkResult);
+        generatedSideResultsRef.current.walk = walkResult;
+        pendingSideTypesRef.current = ["jump", "attack", "idle"];
+        advanceSpriteGenerationProgress("Walk", "Jump");
 
-        if (!walkResponse.ok) throw new Error(walkData.error || "Failed to generate walk sprite sheet");
-        if (!jumpResponse.ok) throw new Error(jumpData.error || "Failed to generate jump sprite sheet");
-        if (!attackResponse.ok) throw new Error(attackData.error || "Failed to generate attack sprite sheet");
-        if (!idleResponse.ok) throw new Error(idleData.error || "Failed to generate idle sprite sheet");
+        if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+        const jumpResult = await generateSpriteAsset({
+          type: "jump",
+          label: "Jump",
+          referenceImageUrls: [walkResult],
+        });
+        setJumpSpriteSheetUrl(jumpResult);
+        generatedSideResultsRef.current.jump = jumpResult;
+        pendingSideTypesRef.current = ["attack", "idle"];
+        advanceSpriteGenerationProgress("Jump", "Attack");
 
-        setWalkSpriteSheetUrl(walkData.imageUrl);
-        setJumpSpriteSheetUrl(jumpData.imageUrl);
-        setAttackSpriteSheetUrl(attackData.imageUrl);
-        setIdleSpriteSheetUrl(idleData.imageUrl);
+        if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+        const attackResult = await generateSpriteAsset({
+          type: "attack",
+          label: "Attack",
+          referenceImageUrls: [walkResult, jumpResult],
+        });
+        setAttackSpriteSheetUrl(attackResult);
+        generatedSideResultsRef.current.attack = attackResult;
+        pendingSideTypesRef.current = ["idle"];
+        advanceSpriteGenerationProgress("Attack", "Idle");
+
+        if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+        const idleResult = await generateSpriteAsset({
+          type: "idle",
+          label: "Idle",
+          referenceImageUrls: [walkResult, jumpResult],
+        });
+        setIdleSpriteSheetUrl(idleResult);
+        generatedSideResultsRef.current.idle = idleResult;
+        pendingSideTypesRef.current = [];
+        advanceSpriteGenerationProgress("Idle", null);
       }
 
       setCompletedSteps((prev) => new Set([...Array.from(prev), 1]));
       setCurrentStep(2);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to generate sprite sheets");
+      if (isAbortLikeError(err) || spriteGenerationCancelledRef.current) {
+        if (gameMode === "isometric") {
+          commitIsoSprites(generatedIsoResultsRef.current);
+        } else {
+          commitSideSprites(generatedSideResultsRef.current);
+        }
+        const completed = Object.keys(generatedIsoResultsRef.current).length || Object.keys(generatedSideResultsRef.current).length;
+        const total = spriteGenerationProgress?.total || 0;
+        setCancelledGenerationSummary({
+          completed,
+          total,
+          remaining: Math.max(0, total - completed),
+        });
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to generate sprite sheets");
+      }
     } finally {
+      spriteGenerationControllerRef.current = null;
+      finishSpriteGenerationProgress();
       setIsGeneratingSpriteSheet(false);
     }
   };
 
   const [regeneratingSpriteSheet, setRegeneratingSpriteSheet] = useState<string | null>(null);
+
+  const proceedWithCancelledGeneration = () => {
+    setCancelledGenerationSummary(null);
+    setCompletedSteps((prev) => new Set([...Array.from(prev), 1]));
+    setCurrentStep(2);
+  };
+
+  const resumePendingSpriteGeneration = async () => {
+    if (!cancelledGenerationSummary || !characterSourceImageUrl) return;
+    setCancelledGenerationSummary(null);
+    spriteGenerationCancelledRef.current = false;
+    setIsGeneratingSpriteSheet(true);
+
+    try {
+      if (gameMode === "isometric") {
+        const labelMap: Record<string, string> = {
+          "walk-down": "Walk Down",
+          "walk-up": "Walk Up",
+          "walk-side": "Walk Side",
+          "attack-down": "Attack Down",
+          "attack-up": "Attack Up",
+          "attack-side": "Attack Side",
+          "idle-iso": "Idle",
+        };
+        const existing = { ...generatedIsoResultsRef.current };
+        const remaining = [...pendingIsoTypesRef.current];
+        setSpriteGenerationProgress({
+          total: Object.keys(existing).length + remaining.length,
+          completed: Object.keys(existing).length,
+          currentLabel: remaining[0] ? labelMap[remaining[0]] : null,
+          completedLabels: Object.keys(existing).map((key) => labelMap[key]),
+        });
+        for (let index = 0; index < remaining.length; index += 1) {
+          if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+          const type = remaining[index];
+          const label = labelMap[type];
+          const refs =
+            type === "attack-up" || type === "attack-side"
+              ? existing["attack-down"]
+                ? [existing["attack-down"]]
+                : undefined
+              : undefined;
+          const imageUrl = await generateSpriteAsset({ type, label, referenceImageUrls: refs });
+          existing[type] = imageUrl;
+          generatedIsoResultsRef.current = { ...existing };
+          pendingIsoTypesRef.current = remaining.slice(index + 1);
+          advanceSpriteGenerationProgress(label, remaining[index + 1] ? labelMap[remaining[index + 1]] : null);
+        }
+        commitIsoSprites(existing);
+      } else {
+        const existing = generatedSideResultsRef.current;
+        const remaining = pendingSideTypesRef.current;
+        const total = Object.keys(existing).length + remaining.length;
+        setSpriteGenerationProgress({
+          total,
+          completed: Object.keys(existing).length,
+          currentLabel: remaining[0] ? remaining[0][0].toUpperCase() + remaining[0].slice(1) : null,
+          completedLabels: Object.keys(existing).map((key) => key[0].toUpperCase() + key.slice(1)),
+        });
+        for (let index = 0; index < remaining.length; index += 1) {
+          if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+          const type = remaining[index];
+          const refs =
+            type === "walk"
+              ? undefined
+              : type === "jump"
+              ? existing.walk
+                ? [existing.walk]
+                : undefined
+              : [existing.walk, existing.jump].filter(Boolean) as string[];
+          const label = type[0].toUpperCase() + type.slice(1);
+          const imageUrl = await generateSpriteAsset({ type, label, referenceImageUrls: refs });
+          existing[type] = imageUrl;
+          generatedSideResultsRef.current = { ...existing };
+          pendingSideTypesRef.current = remaining.slice(index + 1);
+          advanceSpriteGenerationProgress(
+            label,
+            remaining[index + 1] ? remaining[index + 1][0].toUpperCase() + remaining[index + 1].slice(1) : null
+          );
+        }
+        commitSideSprites(existing);
+      }
+      setCompletedSteps((prev) => new Set([...Array.from(prev), 1]));
+      setCurrentStep(2);
+    } catch (err) {
+      if (isAbortLikeError(err) || spriteGenerationCancelledRef.current) {
+        const completed = Object.keys(generatedIsoResultsRef.current).length || Object.keys(generatedSideResultsRef.current).length;
+        const total = spriteGenerationProgress?.total || completed;
+        setCancelledGenerationSummary({ completed, total, remaining: Math.max(0, total - completed) });
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to resume sprite generation");
+      }
+    } finally {
+      spriteGenerationControllerRef.current = null;
+      finishSpriteGenerationProgress();
+      setIsGeneratingSpriteSheet(false);
+    }
+  };
+
+  const cancelSpriteGeneration = () => {
+    spriteGenerationCancelledRef.current = true;
+    spriteGenerationControllerRef.current?.abort();
+    setShowCancelGenerationConfirm(false);
+  };
 
   // Map internal slot names to API sprite types based on game mode
   const getSpriteType = (slot: "walk" | "jump" | "attack" | "idle"): string => {
@@ -1764,6 +1960,47 @@ export default function Home() {
         </div>
       )}
 
+      {showCancelGenerationConfirm && (
+        <div
+          onClick={() => setShowCancelGenerationConfirm(false)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 1300,
+            background: "rgba(0, 0, 0, 0.72)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "1.5rem",
+          }}
+        >
+          <div
+            onClick={(event) => event.stopPropagation()}
+            style={{
+              width: "min(460px, 100%)",
+              borderRadius: "14px",
+              border: "1px solid rgba(255,255,255,0.08)",
+              background: "var(--bg-secondary)",
+              padding: "1.25rem",
+            }}
+          >
+            <div style={{ color: "#ff6b6b", fontSize: "2rem", lineHeight: 1, marginBottom: "0.5rem" }}>X</div>
+            <h3 style={{ marginBottom: "0.5rem" }}>Cancel remaining generations?</h3>
+            <p style={{ color: "var(--text-tertiary)", marginBottom: "1rem" }}>
+              The current request will stop and the completed sheets will be kept available for you to review or resume.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.75rem" }}>
+              <button className="btn btn-secondary" autoFocus onClick={() => setShowCancelGenerationConfirm(false)}>
+                No
+              </button>
+              <button className="btn btn-danger" onClick={cancelSpriteGeneration}>
+                Yes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Step 1: Generate Character */}
       {currentStep === 1 && (
         <div className="step-container">
@@ -2380,6 +2617,153 @@ export default function Home() {
                 </button>
               </div>
 
+              {spriteGenerationProgress && (
+                <div
+                  style={{
+                    marginTop: "1rem",
+                    padding: "1rem",
+                    borderRadius: "12px",
+                    border: "1px solid rgba(255,255,255,0.08)",
+                    background: "rgba(255,255,255,0.03)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.85rem", marginBottom: "0.85rem", flexWrap: "wrap" }}>
+                    <div
+                      style={{
+                        width: "64px",
+                        height: "64px",
+                        borderRadius: "16px",
+                        overflow: "hidden",
+                        border: "1px solid rgba(255,255,255,0.08)",
+                        background: "rgba(255,255,255,0.04)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <img
+                        src={characterImageUrl}
+                        alt="Current character"
+                        style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                      />
+                    </div>
+                    <div style={{ flex: "1 1 260px" }}>
+                      <div style={{ color: "var(--text-tertiary)", fontSize: "0.78rem", marginBottom: "0.25rem" }}>
+                        Generating sprite sheets
+                      </div>
+                      <div style={{ color: "var(--text-primary)", fontSize: "0.98rem", fontWeight: 700 }}>
+                        {spriteGenerationProgress.completed}/{spriteGenerationProgress.total} complete
+                      </div>
+                    </div>
+                    {spriteGenerationProgress.currentLabel && (
+                      <div
+                        style={{
+                          padding: "0.6rem 1rem",
+                          borderRadius: "999px",
+                          background: "rgba(143, 99, 255, 0.22)",
+                          color: "#e3d8ff",
+                          fontSize: "1.05rem",
+                          fontWeight: 700,
+                          minWidth: "220px",
+                          textAlign: "center",
+                        }}
+                      >
+                        {spriteGenerationProgress.currentLabel}
+                      </div>
+                    )}
+                    <button
+                      onClick={() => setShowCancelGenerationConfirm(true)}
+                      style={{
+                        width: "54px",
+                        minWidth: "54px",
+                        height: "54px",
+                        borderRadius: "999px",
+                        border: "1px solid rgba(255,107,107,0.35)",
+                        background: "rgba(255,107,107,0.12)",
+                        color: "#ff6b6b",
+                        cursor: "pointer",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        fontSize: "1.6rem",
+                        fontWeight: 700,
+                      }}
+                      title="Cancel remaining generations"
+                      aria-label="Cancel remaining generations"
+                    >
+                      X
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      width: "100%",
+                      height: "14px",
+                      borderRadius: "999px",
+                      background: "rgba(255,255,255,0.08)",
+                      overflow: "hidden",
+                      marginBottom: "0.75rem",
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${spriteGenerationProgress.total ? ((spriteGenerationProgress.completed + (spriteGenerationProgress.currentLabel ? 0.45 : 0)) / spriteGenerationProgress.total) * 100 : 0}%`,
+                        height: "100%",
+                        background: "linear-gradient(90deg, var(--accent-color), #45d1ff)",
+                        transition: "width 0.2s ease",
+                        minWidth: spriteGenerationProgress.completed || spriteGenerationProgress.currentLabel ? "16px" : 0,
+                      }}
+                    />
+                  </div>
+                  <div style={{ color: "var(--text-tertiary)", fontSize: "0.8rem", marginBottom: "0.45rem" }}>Completed</div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.45rem" }}>
+                    {spriteGenerationProgress.completedLabels.map((label) => (
+                      <span
+                        key={label}
+                        style={{
+                          padding: "0.25rem 0.55rem",
+                          borderRadius: "999px",
+                          background: "rgba(76, 211, 138, 0.15)",
+                          color: "#7ff0b0",
+                          fontSize: "0.78rem",
+                        }}
+                      >
+                        {label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {cancelledGenerationSummary && (
+                <div
+                  style={{
+                    marginTop: "1rem",
+                    padding: "1rem",
+                    borderRadius: "10px",
+                    border: "1px solid rgba(255,107,107,0.2)",
+                    background: "rgba(255,107,107,0.06)",
+                  }}
+                >
+                  <div style={{ color: "#ff9b9b", fontWeight: 700, marginBottom: "0.35rem" }}>
+                    Generation cancelled
+                  </div>
+                  <div style={{ color: "var(--text-secondary)", fontSize: "0.9rem", marginBottom: "0.9rem" }}>
+                    {cancelledGenerationSummary.completed} completed, {cancelledGenerationSummary.remaining} remaining out of {cancelledGenerationSummary.total}.
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.75rem" }}>
+                    <button className="btn btn-secondary" onClick={proceedWithCancelledGeneration}>Proceed as is</button>
+                    <button className="btn btn-primary" onClick={resumePendingSpriteGeneration}>Pick up where left off</button>
+                    <button
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setCancelledGenerationSummary(null);
+                        generateSpriteSheet();
+                      }}
+                    >
+                      Start a fresh session
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div
                 style={{
                   marginTop: "0.85rem",
@@ -2432,7 +2816,9 @@ export default function Home() {
                 <div className="loading">
                   <FalSpinner />
                   <span className="loading-text">
-                    {gameMode === "isometric"
+                    {spriteGenerationProgress?.currentLabel
+                      ? `Generating ${spriteGenerationProgress.currentLabel}...`
+                      : gameMode === "isometric"
                       ? "Creating walk & attack sprite sheets (this takes a moment)..."
                       : "Creating sprite sheets..."}
                   </span>
