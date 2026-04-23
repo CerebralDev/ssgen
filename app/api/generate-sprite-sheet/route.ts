@@ -1,6 +1,7 @@
 import { fal } from "@fal-ai/client";
 import { NextRequest, NextResponse } from "next/server";
 import { generateImage, ImageModel, AspectRatio, GptImageQuality } from "../../lib/generate-image";
+import { getVisualStylePrompt } from "../../lib/visual-styles";
 
 // Configure fal client with API key from environment
 fal.config({
@@ -240,7 +241,16 @@ const ASPECT_RATIOS: Record<SpriteType, AspectRatio> = {
 
 export async function POST(request: NextRequest) {
   try {
-    const { characterImageUrl, type = "walk", customPrompt, referenceImageUrls, imageModel, gptImageQuality } = await request.json();
+    const {
+      characterImageUrl,
+      type = "walk",
+      customPrompt,
+      referenceImageUrls,
+      imageModel,
+      gptImageQuality,
+      visualStyleId,
+      customVisualStyle,
+    } = await request.json();
 
     if (!characterImageUrl) {
       return NextResponse.json(
@@ -256,7 +266,12 @@ export async function POST(request: NextRequest) {
         : undefined;
     const spriteType = (type as SpriteType) || "walk";
     const modelSpecificPrompt = model === "gpt-image-2" ? GPT_IMAGE_2_PROMPTS[spriteType] : undefined;
-    const prompt = customPrompt || modelSpecificPrompt || PROMPTS[spriteType] || PROMPTS.walk;
+    const basePrompt = customPrompt || modelSpecificPrompt || PROMPTS[spriteType] || PROMPTS.walk;
+    const stylePrompt = getVisualStylePrompt(visualStyleId, customVisualStyle);
+    const prompt = `${basePrompt}
+
+Visual style requirements: ${stylePrompt}
+If any earlier wording conflicts with this selected visual style, the selected visual style wins. Keep all frames in this same style.`;
     const aspectRatio = ASPECT_RATIOS[spriteType] || ASPECT_RATIOS.walk;
 
     // Build image_urls: character image + any reference images (e.g. attack-down for consistency)
@@ -278,9 +293,13 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     console.error("Error generating sprite sheet:", error);
-    return NextResponse.json(
-      { error: "Failed to generate sprite sheet" },
-      { status: 500 }
-    );
+    if (error && typeof error === "object" && "body" in error) {
+      console.error("Sprite sheet error body:", JSON.stringify((error as { body: unknown }).body, null, 2));
+    }
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : "Failed to generate sprite sheet";
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

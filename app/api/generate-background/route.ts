@@ -1,23 +1,25 @@
 import { fal } from "@fal-ai/client";
 import { NextRequest, NextResponse } from "next/server";
 import { generateImage, ImageModel, AspectRatio, GptImageQuality } from "../../lib/generate-image";
+import { getVisualStylePrompt } from "../../lib/visual-styles";
 
 // Configure fal client with API key from environment
 fal.config({
   credentials: process.env.FAL_KEY,
 });
 
-const LAYER1_PROMPT = (characterPrompt: string) =>
-  `Create the SKY/BACKDROP layer for a side-scrolling pixel art game parallax background.
+const LAYER1_PROMPT = (characterPrompt: string, stylePrompt: string) =>
+  `Create the SKY/BACKDROP layer for a side-scrolling game parallax background.
 
 This is for a character: "${characterPrompt}"
 
 Create an environment that fits this character's world. This is the FURTHEST layer - only sky and very distant elements (distant mountains, clouds, horizon).
 
-Style: Pixel art, 32-bit retro game aesthetic, matching the character's style..
+Visual style: ${stylePrompt}
+Match the character's selected style and keep the scene game-ready.
 This is a wide panoramic scene.`;
 
-const LAYER2_PROMPT = `Create the MIDDLE layer of a 3-layer parallax background for a side-scrolling pixel art game.
+const LAYER2_PROMPT = (stylePrompt: string) => `Create the MIDDLE layer of a 3-layer parallax background for a side-scrolling game.
 
 I've sent you images of: 1) the character, 2) the background/sky layer already created.
 
@@ -26,22 +28,25 @@ Examples: Naruto → Hidden Leaf Village with Hokage monument, Goku → World To
 
 Elements should fill the frame from middle down to bottom.
 
-Style: Pixel art matching the other images.
+Visual style: ${stylePrompt}
+Match the other images and keep the scene game-ready.
 IMPORTANT: Use a transparent background (checkerboard pattern) so this layer can overlay the others.`;
 
-const LAYER3_PROMPT = `Create the FOREGROUND layer of a 3-layer parallax background for a side-scrolling pixel art game.
+const LAYER3_PROMPT = (stylePrompt: string) => `Create the FOREGROUND layer of a 3-layer parallax background for a side-scrolling game.
 
 I've sent you images of: 1) the character, 2) the background/sky layer, 3) the middle layer.
 
 Create the closest foreground elements (ground, grass, rocks, platforms - whatever fits the character's world) that complete the scene.
 
-Style: Pixel art matching the other images.
+Visual style: ${stylePrompt}
+Match the other images and keep the scene game-ready.
 IMPORTANT: Use a transparent background (checkerboard pattern) so this layer can overlay the others.`;
 
-const ISOMETRIC_MAP_PROMPT = (characterPrompt: string) =>
-  `Create a large, detailed top-down isometric pixel art game world map for a character: "${characterPrompt}". Do not place the character themselves on the map.
+const ISOMETRIC_MAP_PROMPT = (characterPrompt: string, stylePrompt: string) =>
+  `Create a large, detailed top-down isometric game world map for a character: "${characterPrompt}". Do not place the character themselves on the map.
 
 Style: Classic RPG top-down map, 3/4 overhead perspective.
+Visual style: ${stylePrompt}
 
 The map should include a cohesive world with:
 - Winding dirt/stone paths connecting areas
@@ -52,7 +57,7 @@ The map should include a cohesive world with:
 
 This is a single large continuous map image (NOT tiled, NOT a tileset). It should look like a complete, explorable game world viewed from above.
 
-Use detailed 32-bit pixel art style. Make it colorful and inviting. Fill the entire image with map content - no empty borders.`;
+Make it colorful and inviting. Fill the entire image with map content - no empty borders.`;
 
 async function generateLayer(
   model: ImageModel,
@@ -98,6 +103,8 @@ export async function POST(request: NextRequest) {
       existingLayers,   // Optional: { layer1Url, layer2Url, layer3Url } for single layer regen
       imageModel,
       gptImageQuality,
+      visualStyleId,
+      customVisualStyle,
     } = await request.json();
 
     const model: ImageModel = imageModel === "gpt-image-2" ? "gpt-image-2" : "nano-banana-pro";
@@ -105,6 +112,7 @@ export async function POST(request: NextRequest) {
       gptImageQuality === "low" || gptImageQuality === "medium" || gptImageQuality === "high"
         ? gptImageQuality
         : undefined;
+    const stylePrompt = getVisualStylePrompt(visualStyleId, customVisualStyle);
 
     if (!characterImageUrl || !characterPrompt) {
       return NextResponse.json(
@@ -118,7 +126,7 @@ export async function POST(request: NextRequest) {
       console.log("Generating isometric map...");
       const map = await generateLayer(
         model,
-        ISOMETRIC_MAP_PROMPT(characterPrompt),
+        ISOMETRIC_MAP_PROMPT(characterPrompt, stylePrompt),
         [characterImageUrl],
         "1:1",
         quality
@@ -136,7 +144,7 @@ export async function POST(request: NextRequest) {
         console.log("Regenerating layer 1 (sky/background)...");
         const layer1 = await generateLayer(
           model,
-          LAYER1_PROMPT(characterPrompt),
+          LAYER1_PROMPT(characterPrompt, stylePrompt),
           [characterImageUrl],
           "21:9",
           quality
@@ -152,7 +160,7 @@ export async function POST(request: NextRequest) {
         console.log("Regenerating layer 2 (midground)...");
         const layer2Raw = await generateLayer(
           model,
-          LAYER2_PROMPT,
+          LAYER2_PROMPT(stylePrompt),
           [characterImageUrl, existingLayers.layer1Url],
           "21:9",
           quality
@@ -170,7 +178,7 @@ export async function POST(request: NextRequest) {
         console.log("Regenerating layer 3 (foreground)...");
         const layer3Raw = await generateLayer(
           model,
-          LAYER3_PROMPT,
+          LAYER3_PROMPT(stylePrompt),
           [characterImageUrl, existingLayers.layer1Url, existingLayers.layer2Url],
           "21:9",
           quality
@@ -192,7 +200,7 @@ export async function POST(request: NextRequest) {
     console.log("Generating layer 1 (sky/background)...");
     const layer1 = await generateLayer(
       model,
-      LAYER1_PROMPT(characterPrompt),
+      LAYER1_PROMPT(characterPrompt, stylePrompt),
       [characterImageUrl],
       "21:9",
       quality
@@ -202,7 +210,7 @@ export async function POST(request: NextRequest) {
     console.log("Generating layer 2 (midground)...");
     const layer2Raw = await generateLayer(
       model,
-      LAYER2_PROMPT,
+      LAYER2_PROMPT(stylePrompt),
       [characterImageUrl, layer1.url],
       "21:9",
       quality
@@ -216,7 +224,7 @@ export async function POST(request: NextRequest) {
     console.log("Generating layer 3 (foreground)...");
     const layer3Raw = await generateLayer(
       model,
-      LAYER3_PROMPT,
+      LAYER3_PROMPT(stylePrompt),
       [characterImageUrl, layer1.url, layer2.url],
       "21:9",
       quality
