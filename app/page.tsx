@@ -85,6 +85,20 @@ interface FloatingPreview {
   caption?: string;
 }
 
+interface CostEstimate {
+  source: string;
+  model: string;
+  imageCount: number;
+  perImage: number;
+  total: number;
+  note: string;
+}
+
+interface CacheInfo {
+  dir: string;
+  files: { name: string; relativePath: string; size: number; modifiedAt: string }[];
+}
+
 // Get bounding box of non-transparent pixels in image data
 function getContentBounds(ctx: CanvasRenderingContext2D, width: number, height: number): BoundingBox {
   const imageData = ctx.getImageData(0, 0, width, height);
@@ -120,6 +134,10 @@ function getContentBounds(ctx: CanvasRenderingContext2D, width: number, height: 
   };
 }
 
+function formatCost(amount: number) {
+  return `$${amount.toFixed(2)}`;
+}
+
 export default function Home() {
   // Step management
   const [currentStep, setCurrentStep] = useState<Step>(1);
@@ -135,6 +153,12 @@ export default function Home() {
   const [visualStyleId, setVisualStyleId] = useState<VisualStyleId>("pixel-32");
   const [selectedVisualStyleIds, setSelectedVisualStyleIds] = useState<VisualStyleId[]>(["pixel-32"]);
   const [customVisualStyle, setCustomVisualStyle] = useState("");
+  const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null);
+  const [cacheInfo, setCacheInfo] = useState<CacheInfo | null>(null);
+  const [cacheDirInput, setCacheDirInput] = useState("");
+  const [isCachePanelOpen, setIsCachePanelOpen] = useState(false);
+  const [cacheStatus, setCacheStatus] = useState<string | null>(null);
+  const [generationSessionId, setGenerationSessionId] = useState(() => `session-${Date.now()}`);
   const [stylePreview, setStylePreview] = useState<{ label: string; src: string } | null>(null);
   const [floatingPreview, setFloatingPreview] = useState<FloatingPreview | null>(null);
   const [regeneratingCharacterStyleId, setRegeneratingCharacterStyleId] = useState<VisualStyleId | null>(null);
@@ -255,6 +279,16 @@ export default function Home() {
   // Error handling
   const [error, setError] = useState<string | null>(null);
   const selectedVisualStyles = VISUAL_STYLES.filter((style) => selectedVisualStyleIds.includes(style.id));
+  const perImageEstimate = costEstimate?.perImage || 0;
+  const characterCandidateCount = Math.max(1, selectedVisualStyleIds.length);
+  const characterCandidateCost = characterCandidateCount * perImageEstimate;
+  const spriteGenerationCount = gameMode === "isometric" ? 7 : 4;
+  const spriteGenerationCost = spriteGenerationCount * perImageEstimate;
+  const priceLabel = costEstimate
+    ? `${costEstimate.model}${imageModel === "gpt-image-2" ? ` (${gptImageQuality})` : ""}`
+    : imageModel === "gpt-image-2"
+    ? `GPT-Image-2 (${gptImageQuality})`
+    : "Nano Banana Pro";
 
   // Initialize walk divider positions when grid changes
   useEffect(() => {
@@ -488,6 +522,14 @@ export default function Home() {
 
   // Sandbox keyboard controls and game loop are now handled inside PixiSandbox component
 
+  const prefetchImage = useCallback((imageUrl: string | null | undefined) => {
+    if (!imageUrl) return;
+    const img = new Image();
+    img.decoding = "async";
+    img.loading = "eager";
+    img.src = imageUrl;
+  }, []);
+
   const showFloatingPreview = useCallback(
     (event: React.MouseEvent, preview: Omit<FloatingPreview, "x" | "y">) => {
       setFloatingPreview({
@@ -495,8 +537,9 @@ export default function Home() {
         x: event.clientX,
         y: event.clientY,
       });
+      prefetchImage(preview.src);
     },
-    []
+    [prefetchImage]
   );
 
   const moveFloatingPreview = useCallback((event: React.MouseEvent) => {
@@ -506,6 +549,99 @@ export default function Home() {
   const hideFloatingPreview = useCallback(() => {
     setFloatingPreview(null);
   }, []);
+
+  const refreshCacheInfo = useCallback(async () => {
+    try {
+      const response = await fetch("/api/cache");
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to read cache");
+      setCacheInfo(data);
+      setCacheDirInput(data.dir || "");
+    } catch (err) {
+      setCacheStatus(err instanceof Error ? err.message : "Failed to read cache");
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshCacheInfo();
+  }, [refreshCacheInfo]);
+
+  useEffect(() => {
+    fetch("/api/estimate-cost", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ imageModel, gptImageQuality, imageCount: spriteGenerationCount }),
+    })
+      .then((response) => response.json())
+      .then((data) => setCostEstimate(data))
+      .catch(() => setCostEstimate(null));
+  }, [imageModel, gptImageQuality, spriteGenerationCount]);
+
+  const cacheImage = async (imageUrl: string, spriteId: string, stage: "generated" | "background-removed") => {
+    try {
+      const response = await fetch("/api/cache", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save",
+          imageUrl,
+          sessionId: generationSessionId,
+          model: imageModel,
+          spriteId,
+          stage,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to cache image");
+      refreshCacheInfo();
+      return data.url as string;
+    } catch {
+      return null;
+    }
+  };
+
+  const updateCacheDir = async () => {
+    setCacheStatus(null);
+    try {
+      const response = await fetch("/api/cache", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set-dir", dir: cacheDirInput }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to update cache path");
+      setCacheInfo(data);
+      await refreshCacheInfo();
+      setCacheStatus("Cache path updated.");
+    } catch (err) {
+      setCacheStatus(err instanceof Error ? err.message : "Failed to update cache path");
+    }
+  };
+
+  const openCacheDir = async () => {
+    await fetch("/api/cache", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "open" }),
+    });
+  };
+
+  const clearCacheDir = async () => {
+    setCacheStatus(null);
+    try {
+      const response = await fetch("/api/cache", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "clear" }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to clear cache");
+      setCacheInfo(data);
+      setCacheStatus("Cache cleared.");
+    } catch (err) {
+      setCacheStatus(err instanceof Error ? err.message : "Failed to clear cache");
+    }
+  };
 
   const toggleVisualStyleCandidate = (styleId: VisualStyleId) => {
     setSelectedVisualStyleIds((prev) => {
@@ -582,10 +718,13 @@ export default function Home() {
             throw new Error(data.error || `Failed to generate ${style.label}`);
           }
 
+          const cachedUrl = await cacheImage(data.imageUrl, `character-${style.id}`, "generated");
+          prefetchImage(cachedUrl || data.imageUrl);
+
           return {
             styleId: style.id,
             styleLabel: style.label,
-            imageUrl: data.imageUrl as string,
+            imageUrl: (cachedUrl || data.imageUrl) as string,
             sourceImageUrl: data.imageUrl as string,
             width: data.width,
             height: data.height,
@@ -820,7 +959,7 @@ export default function Home() {
   };
 
   const regenerateIsoAttack = async (dir: "attack-down" | "attack-up" | "attack-side") => {
-    if (!characterImageUrl) return;
+    if (!characterSourceImageUrl) return;
 
     setError(null);
     setRegeneratingSpriteSheet(dir);
@@ -832,12 +971,19 @@ export default function Home() {
       const response = await fetch("/api/generate-sprite-sheet", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ characterImageUrl, type: dir, referenceImageUrls: refUrls, imageModel, gptImageQuality }),
+        body: JSON.stringify({
+          characterImageUrl: characterSourceImageUrl,
+          type: dir,
+          referenceImageUrls: refUrls,
+          imageModel,
+          gptImageQuality,
+          visualStyleId,
+          customVisualStyle,
+        }),
       });
 
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `Failed to regenerate ${dir}`);
-
       if (dir === "attack-down") setIsoAttackDownUrl(data.imageUrl);
       else if (dir === "attack-up") setIsoAttackUpUrl(data.imageUrl);
       else setIsoAttackSideUrl(data.imageUrl);
@@ -908,7 +1054,7 @@ export default function Home() {
   };
 
   const generateBackground = async () => {
-    if (!characterImageUrl) return;
+    if (!characterSourceImageUrl) return;
 
     setError(null);
     setIsGeneratingBackground(true);
@@ -918,10 +1064,12 @@ export default function Home() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          characterImageUrl,
+          characterImageUrl: characterSourceImageUrl,
           characterPrompt: characterPrompt || "pixel art game character",
           imageModel,
           gptImageQuality,
+          visualStyleId,
+          customVisualStyle,
         }),
       });
 
@@ -945,7 +1093,7 @@ export default function Home() {
   };
 
   const generateIsometricMap = async () => {
-    if (!characterImageUrl) return;
+    if (!characterSourceImageUrl) return;
 
     setError(null);
     setIsGeneratingBackground(true);
@@ -955,11 +1103,13 @@ export default function Home() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          characterImageUrl,
+          characterImageUrl: characterSourceImageUrl,
           characterPrompt: characterPrompt || "pixel art game character",
           mode: "isometric",
           imageModel,
           gptImageQuality,
+          visualStyleId,
+          customVisualStyle,
         }),
       });
 
@@ -980,7 +1130,7 @@ export default function Home() {
   const [regeneratingLayer, setRegeneratingLayer] = useState<number | null>(null);
 
   const regenerateBackgroundLayer = async (layerNumber: 1 | 2 | 3) => {
-    if (!characterImageUrl || !characterPrompt || !customBackgroundLayers.layer1Url) return;
+    if (!characterSourceImageUrl || !characterPrompt || !customBackgroundLayers.layer1Url) return;
 
     setError(null);
     setRegeneratingLayer(layerNumber);
@@ -990,12 +1140,14 @@ export default function Home() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          characterImageUrl,
+          characterImageUrl: characterSourceImageUrl,
           characterPrompt,
           regenerateLayer: layerNumber,
           existingLayers: customBackgroundLayers,
           imageModel,
           gptImageQuality,
+          visualStyleId,
+          customVisualStyle,
         }),
       });
 
@@ -1689,6 +1841,43 @@ export default function Home() {
           </div>
 
           <div style={{ marginBottom: "1.5rem" }}>
+            <button className="btn btn-secondary" onClick={() => setIsCachePanelOpen((open) => !open)}>
+              Cache ({cacheInfo?.files.length || 0})
+            </button>
+            {isCachePanelOpen && (
+              <div
+                style={{
+                  marginTop: "0.75rem",
+                  padding: "1rem",
+                  background: "var(--bg-secondary)",
+                  border: "1px solid var(--border-color)",
+                  borderRadius: "8px",
+                }}
+              >
+                <div style={{ fontSize: "0.85rem", color: "var(--text-secondary)", marginBottom: "0.75rem", fontWeight: 600 }}>
+                  Generated Image Cache
+                </div>
+                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.6rem" }}>
+                  <input
+                    className="text-input"
+                    value={cacheDirInput}
+                    onChange={(e) => setCacheDirInput(e.target.value)}
+                    placeholder="Cache folder path"
+                    style={{ flex: "1 1 360px", margin: 0 }}
+                  />
+                  <button className="btn btn-secondary" onClick={updateCacheDir}>Save</button>
+                  <button className="btn btn-secondary" onClick={openCacheDir}>Open</button>
+                  <button className="btn btn-secondary" onClick={clearCacheDir}>Clear</button>
+                </div>
+                <div style={{ color: "var(--text-tertiary)", fontSize: "0.8rem" }}>
+                  {cacheInfo?.dir || "generated-cache"} · {cacheInfo?.files.length || 0} files
+                  {cacheStatus ? ` · ${cacheStatus}` : ""}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div style={{ marginBottom: "1.5rem" }}>
             <label
               style={{
                 display: "block",
@@ -2032,6 +2221,56 @@ export default function Home() {
             </button>
           </div>
 
+          <div
+            style={{
+              marginTop: "0.85rem",
+              border: "1px solid var(--border-color)",
+              borderRadius: "10px",
+              background: "var(--bg-secondary)",
+              overflow: "hidden",
+            }}
+          >
+            <div style={{ padding: "0.75rem 0.9rem", color: "var(--text-secondary)", fontSize: "0.83rem", fontWeight: 600 }}>
+              Character generation estimate
+            </div>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.84rem" }}>
+              <thead>
+                <tr style={{ color: "var(--text-tertiary)", textAlign: "left" }}>
+                  <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Type</th>
+                  <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Quantity</th>
+                  <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Cost Each</th>
+                  <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr style={{ color: "var(--text-secondary)", borderTop: "1px solid rgba(255,255,255,0.06)" }}>
+                  <td style={{ padding: "0.6rem 0.9rem" }}>
+                    Style candidates ({selectedVisualStyles.map((style) => style.label).join(", ")})
+                  </td>
+                  <td style={{ padding: "0.6rem 0.9rem" }}>{characterCandidateCount}</td>
+                  <td style={{ padding: "0.6rem 0.9rem" }}>{perImageEstimate ? formatCost(perImageEstimate) : "?"}</td>
+                  <td style={{ padding: "0.6rem 0.9rem" }}>
+                    {perImageEstimate ? formatCost(characterCandidateCost) : "pricing unavailable"}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div
+              style={{
+                padding: "0.8rem 0.9rem",
+                borderTop: "1px solid rgba(255,255,255,0.06)",
+                color: "#ff6b6b",
+                fontSize: "0.9rem",
+                fontWeight: 700,
+              }}
+            >
+              Total Cost Estimate for this generation: {perImageEstimate ? formatCost(characterCandidateCost) : "pricing unavailable"}
+            </div>
+            <div style={{ color: "#ff9a9a", fontSize: "0.78rem", padding: "0 0.9rem 0.8rem" }}>
+              Estimate only. Actual fal.ai pricing can change and may vary by output size or endpoint.
+            </div>
+          </div>
+
           {isGeneratingCharacter && (
             <div className="loading">
               <FalSpinner />
@@ -2141,6 +2380,54 @@ export default function Home() {
                 </button>
               </div>
 
+              <div
+                style={{
+                  marginTop: "0.85rem",
+                  border: "1px solid var(--border-color)",
+                  borderRadius: "10px",
+                  background: "var(--bg-secondary)",
+                  overflow: "hidden",
+                }}
+              >
+                <div style={{ padding: "0.75rem 0.9rem", color: "var(--text-secondary)", fontSize: "0.83rem", fontWeight: 600 }}>
+                  Sprite generation estimate for selected style: {priceLabel}
+                </div>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.84rem" }}>
+                  <thead>
+                    <tr style={{ color: "var(--text-tertiary)", textAlign: "left" }}>
+                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Sheet Type</th>
+                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Quantity</th>
+                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Cost Each</th>
+                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr style={{ color: "var(--text-secondary)", borderTop: "1px solid rgba(255,255,255,0.06)" }}>
+                      <td style={{ padding: "0.6rem 0.9rem" }}>{gameMode === "isometric" ? "Isometric sheets" : "Walk, jump, attack, idle"}</td>
+                      <td style={{ padding: "0.6rem 0.9rem" }}>{spriteGenerationCount}</td>
+                      <td style={{ padding: "0.6rem 0.9rem" }}>{perImageEstimate ? formatCost(perImageEstimate) : "?"}</td>
+                      <td style={{ padding: "0.6rem 0.9rem" }}>
+                        {perImageEstimate ? formatCost(spriteGenerationCost) : "pricing unavailable"}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+                <div
+                  style={{
+                    padding: "0.8rem 0.9rem",
+                    borderTop: "1px solid rgba(255,255,255,0.06)",
+                    color: "#ff6b6b",
+                    fontSize: "0.9rem",
+                    fontWeight: 700,
+                  }}
+                >
+                  Total Cost Estimate for this generation: {perImageEstimate ? formatCost(spriteGenerationCost) : "pricing unavailable"}
+                </div>
+                <div style={{ color: "#ff9a9a", fontSize: "0.78rem", padding: "0 0.9rem 0.8rem" }}>
+                  Estimate only. Actual fal.ai pricing can change and may vary by output size or endpoint.
+                </div>
+              </div>
+
               {isGeneratingSpriteSheet && (
                 <div className="loading">
                   <FalSpinner />
@@ -2214,10 +2501,21 @@ export default function Home() {
                   <button
                     className="btn btn-secondary"
                     onClick={async () => {
-                      if (!characterImageUrl) return;
+                      if (!characterSourceImageUrl) return;
                       setRegeneratingSpriteSheet("idle-iso");
                       try {
-                        const res = await fetch("/api/generate-sprite-sheet", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ characterImageUrl, type: "idle-iso", imageModel, gptImageQuality }) });
+                        const res = await fetch("/api/generate-sprite-sheet", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            characterImageUrl: characterSourceImageUrl,
+                            type: "idle-iso",
+                            imageModel,
+                            gptImageQuality,
+                            visualStyleId,
+                            customVisualStyle,
+                          }),
+                        });
                         const data = await res.json();
                         if (!res.ok) throw new Error(data.error);
                         setIsoIdleUrl(data.imageUrl);
@@ -3322,6 +3620,7 @@ export default function Home() {
               setInputImageUrl("");
               setCharacterInputMode("text");
               setGameMode("side-scroller");
+              setGenerationSessionId(`session-${Date.now()}`);
               setVisualStyleId("pixel-32");
               setSelectedVisualStyleIds(["pixel-32"]);
               setCustomVisualStyle("");
