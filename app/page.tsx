@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback, lazy, Suspense } from "react";
+import { VISUAL_STYLES, type VisualStyleId } from "./lib/visual-styles";
 
 // Dynamically import sandbox components to avoid SSR issues
 const PixiSandbox = lazy(() => import("./components/PixiSandbox"));
@@ -12,6 +13,18 @@ const DEFAULT_ISOMETRIC_SCALES = {
   walkDown: 1, walkUp: 1, walkSide: 1,
   attackDown: 1, attackUp: 1, attackSide: 1.45,
   idle: 1,
+};
+
+const STYLE_EXAMPLES: Partial<Record<VisualStyleId, string>> = {
+  "pixel-32": "32bit.png",
+  "pixel-16": "16bit.png",
+  "pixel-8": "8bit.png",
+  cartoon: "cartoon.png",
+  anime: "anime.png",
+  "3d-game-asset": "3dgame.png",
+  "low-poly": "lowpoly.png",
+  "comic-book": "comicbook.png",
+  storybook: "storybook.png",
 };
 
 // Fal Logo SVG component
@@ -53,6 +66,23 @@ interface Frame {
   height: number;
   // Bounding box of actual content (non-transparent pixels) within this frame
   contentBounds: BoundingBox;
+}
+
+interface CharacterCandidate {
+  styleId: VisualStyleId;
+  styleLabel: string;
+  imageUrl: string;
+  sourceImageUrl: string;
+  width?: number;
+  height?: number;
+}
+
+interface FloatingPreview {
+  label: string;
+  src: string;
+  x: number;
+  y: number;
+  caption?: string;
 }
 
 // Get bounding box of non-transparent pixels in image data
@@ -102,6 +132,12 @@ export default function Home() {
   const [imageModel, setImageModel] = useState<ImageModel>("nano-banana-pro");
   // Quality tier for gpt-image-2 (ignored by nano-banana-pro)
   const [gptImageQuality, setGptImageQuality] = useState<GptImageQuality>("high");
+  const [visualStyleId, setVisualStyleId] = useState<VisualStyleId>("pixel-32");
+  const [selectedVisualStyleIds, setSelectedVisualStyleIds] = useState<VisualStyleId[]>(["pixel-32"]);
+  const [customVisualStyle, setCustomVisualStyle] = useState("");
+  const [stylePreview, setStylePreview] = useState<{ label: string; src: string } | null>(null);
+  const [floatingPreview, setFloatingPreview] = useState<FloatingPreview | null>(null);
+  const [regeneratingCharacterStyleId, setRegeneratingCharacterStyleId] = useState<VisualStyleId | null>(null);
 
   // Per-sprite manual scale multipliers for the sandbox
   const [sideScrollerScales, setSideScrollerScales] = useState(DEFAULT_SIDE_SCROLLER_SCALES);
@@ -118,6 +154,8 @@ export default function Home() {
   const [characterPrompt, setCharacterPrompt] = useState("");
   const [inputImageUrl, setInputImageUrl] = useState("");
   const [characterImageUrl, setCharacterImageUrl] = useState<string | null>(null);
+  const [characterSourceImageUrl, setCharacterSourceImageUrl] = useState<string | null>(null);
+  const [characterCandidates, setCharacterCandidates] = useState<CharacterCandidate[]>([]);
   const [isGeneratingCharacter, setIsGeneratingCharacter] = useState(false);
 
   // Step 2: Sprite sheet generation (walk + jump + attack + idle)
@@ -216,6 +254,7 @@ export default function Home() {
 
   // Error handling
   const [error, setError] = useState<string | null>(null);
+  const selectedVisualStyles = VISUAL_STYLES.filter((style) => selectedVisualStyleIds.includes(style.id));
 
   // Initialize walk divider positions when grid changes
   useEffect(() => {
@@ -449,8 +488,46 @@ export default function Home() {
 
   // Sandbox keyboard controls and game loop are now handled inside PixiSandbox component
 
+  const showFloatingPreview = useCallback(
+    (event: React.MouseEvent, preview: Omit<FloatingPreview, "x" | "y">) => {
+      setFloatingPreview({
+        ...preview,
+        x: event.clientX,
+        y: event.clientY,
+      });
+    },
+    []
+  );
+
+  const moveFloatingPreview = useCallback((event: React.MouseEvent) => {
+    setFloatingPreview((prev) => (prev ? { ...prev, x: event.clientX, y: event.clientY } : prev));
+  }, []);
+
+  const hideFloatingPreview = useCallback(() => {
+    setFloatingPreview(null);
+  }, []);
+
+  const toggleVisualStyleCandidate = (styleId: VisualStyleId) => {
+    setSelectedVisualStyleIds((prev) => {
+      if (prev.includes(styleId)) {
+        return prev.length === 1 ? prev : prev.filter((id) => id !== styleId);
+      }
+      return [...prev, styleId];
+    });
+  };
+
+  const useCharacterCandidate = (candidate: CharacterCandidate) => {
+    setCharacterImageUrl(candidate.imageUrl);
+    setCharacterSourceImageUrl(candidate.sourceImageUrl);
+    setVisualStyleId(candidate.styleId);
+    setError(null);
+  };
+
   // API calls
-  const generateCharacter = async () => {
+  const generateCharacterCandidates = async (
+    styleIds: VisualStyleId[],
+    mode: "replace-all" | "replace-one" = "replace-all"
+  ) => {
     // Validate based on input mode
     if (characterInputMode === "text" && !characterPrompt.trim()) {
       setError("Please enter a prompt");
@@ -462,35 +539,100 @@ export default function Home() {
     }
 
     setError(null);
-    setIsGeneratingCharacter(true);
+    if (mode === "replace-all") {
+      setIsGeneratingCharacter(true);
+      setCharacterImageUrl(null);
+      setCharacterSourceImageUrl(null);
+      setCharacterCandidates([]);
+    } else {
+      setRegeneratingCharacterStyleId(styleIds[0] ?? null);
+    }
 
     try {
-      const requestBody = characterInputMode === "image"
-        ? { imageUrl: inputImageUrl, prompt: characterPrompt || undefined, imageModel, gptImageQuality }
-        : { prompt: characterPrompt, imageModel, gptImageQuality };
+      const candidates = await Promise.all(
+        styleIds.map(async (styleId) => {
+          const style = VISUAL_STYLES.find((candidateStyle) => candidateStyle.id === styleId) || VISUAL_STYLES[0];
+          const requestBody =
+            characterInputMode === "image"
+              ? {
+                  imageUrl: inputImageUrl,
+                  prompt: characterPrompt || undefined,
+                  imageModel,
+                  gptImageQuality,
+                  visualStyleId: style.id,
+                  customVisualStyle,
+                }
+              : {
+                  prompt: characterPrompt,
+                  imageModel,
+                  gptImageQuality,
+                  visualStyleId: style.id,
+                  customVisualStyle,
+                };
 
-      const response = await fetch("/api/generate-character", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(requestBody),
-      });
+          const response = await fetch("/api/generate-character", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(requestBody),
+          });
 
-      const data = await response.json();
+          const data = await response.json();
 
-      if (!response.ok) {
-        throw new Error(data.error || "Failed to generate character");
+          if (!response.ok) {
+            throw new Error(data.error || `Failed to generate ${style.label}`);
+          }
+
+          return {
+            styleId: style.id,
+            styleLabel: style.label,
+            imageUrl: data.imageUrl as string,
+            sourceImageUrl: data.imageUrl as string,
+            width: data.width,
+            height: data.height,
+          };
+        })
+      );
+
+      if (mode === "replace-all") {
+        setCharacterCandidates(candidates);
+      } else {
+        setCharacterCandidates((prev) =>
+          prev.map((candidate) =>
+            candidate.styleId === candidates[0]?.styleId ? candidates[0] : candidate
+          )
+        );
       }
 
-      setCharacterImageUrl(data.imageUrl);
+      if (candidates.length === 1 && mode === "replace-all") {
+        useCharacterCandidate(candidates[0]);
+      } else if (
+        candidates.length === 1 &&
+        (visualStyleId === candidates[0].styleId || characterCandidates.length === 1)
+      ) {
+        useCharacterCandidate(candidates[0]);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to generate character");
     } finally {
-      setIsGeneratingCharacter(false);
+      if (mode === "replace-all") {
+        setIsGeneratingCharacter(false);
+      } else {
+        setRegeneratingCharacterStyleId(null);
+      }
     }
   };
 
+  const generateCharacter = async () => {
+    const styleIds = selectedVisualStyleIds.length > 0 ? selectedVisualStyleIds : [visualStyleId];
+    await generateCharacterCandidates(styleIds, "replace-all");
+  };
+
+  const regenerateCharacterCandidate = async (styleId: VisualStyleId) => {
+    await generateCharacterCandidates([styleId], "replace-one");
+  };
+
   const generateSpriteSheet = async () => {
-    if (!characterImageUrl) return;
+    if (!characterSourceImageUrl) return;
 
     setError(null);
     setIsGeneratingSpriteSheet(true);
@@ -502,27 +644,27 @@ export default function Home() {
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "walk-down", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "walk-down", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "walk-up", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "walk-up", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "walk-side", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "walk-side", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "attack-down", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "attack-down", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "idle-iso", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "idle-iso", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
         ]);
 
@@ -551,12 +693,12 @@ export default function Home() {
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "attack-up", referenceImageUrls: [atkDownData.imageUrl], imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "attack-up", referenceImageUrls: [atkDownData.imageUrl], imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "attack-side", referenceImageUrls: [atkDownData.imageUrl], imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "attack-side", referenceImageUrls: [atkDownData.imageUrl], imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
         ]);
 
@@ -574,22 +716,22 @@ export default function Home() {
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "walk", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "walk", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "jump", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "jump", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "attack", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "attack", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
           fetch("/api/generate-sprite-sheet", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ characterImageUrl, type: "idle", imageModel, gptImageQuality }),
+            body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: "idle", imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
           }),
         ]);
 
@@ -641,7 +783,7 @@ export default function Home() {
   };
 
   const regenerateSpriteSheet = async (type: "walk" | "jump" | "attack" | "idle") => {
-    if (!characterImageUrl) return;
+    if (!characterSourceImageUrl) return;
 
     setError(null);
     setRegeneratingSpriteSheet(type);
@@ -650,7 +792,7 @@ export default function Home() {
       const response = await fetch("/api/generate-sprite-sheet", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ characterImageUrl, type: getSpriteType(type), imageModel, gptImageQuality }),
+        body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: getSpriteType(type), imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
       });
 
       const data = await response.json();
@@ -1375,6 +1517,101 @@ export default function Home() {
 
       {error && <div className="error-message">{error}</div>}
 
+      {stylePreview && (
+        <div
+          onClick={() => setStylePreview(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(7, 10, 18, 0.8)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 2000,
+            padding: "2rem",
+          }}
+        >
+          <div
+            onClick={(event) => event.stopPropagation()}
+            style={{
+              maxWidth: "min(90vw, 720px)",
+              width: "100%",
+              background: "rgba(10, 14, 26, 0.96)",
+              border: "1px solid rgba(255,255,255,0.12)",
+              borderRadius: "16px",
+              padding: "1.25rem",
+              boxShadow: "0 30px 80px rgba(0, 0, 0, 0.45)",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "0.5rem" }}>
+              <button
+                onClick={() => setStylePreview(null)}
+                aria-label="Close style preview"
+                style={{
+                  border: "1px solid rgba(255,255,255,0.15)",
+                  background: "transparent",
+                  color: "#fff",
+                  borderRadius: "999px",
+                  width: "34px",
+                  height: "34px",
+                  cursor: "pointer",
+                  fontSize: "1.1rem",
+                }}
+              >
+                ×
+              </button>
+            </div>
+            <img
+              src={stylePreview.src}
+              alt={`${stylePreview.label} enlarged example`}
+              style={{ width: "100%", display: "block", borderRadius: "12px", background: "#111" }}
+            />
+            <div style={{ color: "#fff", fontWeight: 600, marginTop: "0.75rem", textAlign: "center" }}>
+              {stylePreview.label}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {floatingPreview && (
+        <div
+          style={{
+            position: "fixed",
+            left: Math.max(16, floatingPreview.x + 24),
+            top: Math.max(16, floatingPreview.y + 24),
+            width: "240px",
+            pointerEvents: "none",
+            zIndex: 1900,
+            background: "rgba(8, 12, 22, 0.94)",
+            border: "1px solid rgba(255,255,255,0.12)",
+            borderRadius: "14px",
+            padding: "0.6rem",
+            boxShadow: "0 18px 36px rgba(0, 0, 0, 0.35)",
+          }}
+        >
+          <img
+            src={floatingPreview.src}
+            alt={floatingPreview.label}
+            style={{
+              width: "100%",
+              display: "block",
+              borderRadius: "10px",
+              aspectRatio: "1 / 1",
+              objectFit: "cover",
+              background: "#111",
+            }}
+          />
+          <div style={{ color: "#fff", fontWeight: 600, fontSize: "0.82rem", marginTop: "0.5rem" }}>
+            Preview of {floatingPreview.label}
+          </div>
+          {floatingPreview.caption && (
+            <div style={{ color: "rgba(255,255,255,0.72)", fontSize: "0.76rem", marginTop: "0.15rem" }}>
+              {floatingPreview.caption}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Step 1: Generate Character */}
       {currentStep === 1 && (
         <div className="step-container">
@@ -1451,6 +1688,130 @@ export default function Home() {
             )}
           </div>
 
+          <div style={{ marginBottom: "1.5rem" }}>
+            <label
+              style={{
+                display: "block",
+                fontSize: "0.8rem",
+                color: "var(--text-tertiary)",
+                marginBottom: "0.5rem",
+                textTransform: "uppercase",
+                letterSpacing: "0.05em",
+              }}
+            >
+              Visual Style Candidates
+            </label>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: "0.5rem" }}>
+              {VISUAL_STYLES.map((style) => {
+                const checked = selectedVisualStyleIds.includes(style.id);
+                const exampleFile = STYLE_EXAMPLES[style.id];
+                const exampleSrc = exampleFile ? `/api/style-example?file=${encodeURIComponent(exampleFile)}` : null;
+                return (
+                  <label
+                    key={style.id}
+                    onMouseEnter={(event) => {
+                      if (exampleSrc) {
+                        showFloatingPreview(event, {
+                          label: style.label,
+                          src: exampleSrc,
+                          caption: "Style example",
+                        });
+                      }
+                    }}
+                    onMouseMove={moveFloatingPreview}
+                    onMouseLeave={hideFloatingPreview}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "0.5rem",
+                      padding: "0.65rem 0.75rem",
+                      color: checked ? "var(--text-primary)" : "var(--text-secondary)",
+                      border: `1px solid ${checked ? "var(--accent-color)" : "var(--border-color)"}`,
+                      borderRadius: "8px",
+                      background: checked ? "rgba(143, 99, 255, 0.14)" : "var(--bg-secondary)",
+                      cursor: "pointer",
+                      fontSize: "0.85rem",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleVisualStyleCandidate(style.id)}
+                    />
+                    {style.label}
+                  </label>
+                );
+              })}
+            </div>
+            <p style={{ color: "var(--text-tertiary)", fontSize: "0.85rem", marginTop: "0.5rem" }}>
+              Selected: {selectedVisualStyles.map((style) => style.label).join(", ")}
+            </p>
+            {selectedVisualStyleIds.includes("custom") && (
+              <textarea
+                className="text-input"
+                rows={2}
+                spellCheck={false}
+                placeholder="Describe the style to apply everywhere, e.g. 'dark inked roguelike character art with muted watercolor shading.'"
+                value={customVisualStyle}
+                onChange={(e) => setCustomVisualStyle(e.target.value)}
+                style={{ marginTop: "0.75rem" }}
+              />
+            )}
+            <div style={{ marginTop: "1rem" }}>
+              <h3
+                style={{
+                  fontSize: "0.85rem",
+                  color: "var(--text-tertiary)",
+                  marginBottom: "0.75rem",
+                  textTransform: "uppercase",
+                  letterSpacing: "0.05em",
+                }}
+              >
+                Style Examples
+              </h3>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(9, minmax(0, 1fr))", gap: "0.5rem" }}>
+                {VISUAL_STYLES.filter((style) => STYLE_EXAMPLES[style.id]).map((style) => {
+                  const file = STYLE_EXAMPLES[style.id]!;
+                  const src = `/api/style-example?file=${encodeURIComponent(file)}`;
+                  return (
+                    <button
+                      key={style.id}
+                      onClick={() => setStylePreview({ label: style.label, src })}
+                      onMouseEnter={(event) =>
+                        showFloatingPreview(event, { label: style.label, src, caption: "Style example" })
+                      }
+                      onMouseMove={moveFloatingPreview}
+                      onMouseLeave={hideFloatingPreview}
+                      style={{
+                        border: "1px solid var(--border-color)",
+                        borderRadius: "8px",
+                        background: "var(--bg-secondary)",
+                        color: "var(--text-secondary)",
+                        padding: "0.4rem",
+                        cursor: "pointer",
+                        textAlign: "left",
+                      }}
+                    >
+                      <img
+                        src={src}
+                        alt={`${style.label} example`}
+                        style={{
+                          width: "100%",
+                          aspectRatio: "1 / 1",
+                          objectFit: "cover",
+                          borderRadius: "6px",
+                          display: "block",
+                          marginBottom: "0.35rem",
+                        }}
+                      />
+                      <div style={{ fontSize: "0.68rem", fontWeight: 600, lineHeight: 1.25 }}>{style.label}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
           {/* Game mode toggle — segmented control */}
           <div style={{ marginBottom: "1.5rem" }}>
             <label style={{ display: "block", fontSize: "0.8rem", color: "var(--text-tertiary)", marginBottom: "0.5rem", textTransform: "uppercase", letterSpacing: "0.05em" }}>Game Style</label>
@@ -1513,7 +1874,7 @@ export default function Home() {
                 className="text-input"
                 rows={3}
                 spellCheck={false}
-                placeholder="Describe your pixel art character (e.g., 'pixel art knight with sword and shield, medieval armor, 32-bit style')"
+                placeholder="Describe your character (e.g., 'knight with sword and shield, medieval armor, bright heroic colors')"
                 value={characterPrompt}
                 onChange={(e) => setCharacterPrompt(e.target.value)}
               />
@@ -1577,6 +1938,9 @@ export default function Home() {
                           const reader = new FileReader();
                           reader.onload = (event) => {
                             setInputImageUrl(event.target?.result as string);
+                            setCharacterImageUrl(null);
+                            setCharacterSourceImageUrl(null);
+                            setCharacterCandidates([]);
                           };
                           reader.readAsDataURL(file);
                         }
@@ -1601,7 +1965,12 @@ export default function Home() {
                       style={{ maxWidth: "250px", maxHeight: "250px", borderRadius: "4px", display: "block" }}
                     />
                     <button
-                      onClick={() => setInputImageUrl("")}
+                      onClick={() => {
+                        setInputImageUrl("");
+                        setCharacterImageUrl(null);
+                        setCharacterSourceImageUrl(null);
+                        setCharacterCandidates([]);
+                      }}
                       style={{
                         position: "absolute",
                         top: "0.5rem",
@@ -1629,14 +1998,14 @@ export default function Home() {
               <div className="input-group" style={{ marginTop: "1rem" }}>
                 <label htmlFor="promptOptional">Additional Instructions (optional)</label>
                 <textarea
-                  id="promptOptional"
-                  className="text-input"
-                  rows={2}
-                  spellCheck={false}
-                  placeholder="Any additional instructions for the pixel art conversion..."
-                  value={characterPrompt}
-                  onChange={(e) => setCharacterPrompt(e.target.value)}
-                />
+                id="promptOptional"
+                className="text-input"
+                rows={2}
+                spellCheck={false}
+                placeholder="Any additional instructions for the style conversion..."
+                value={characterPrompt}
+                onChange={(e) => setCharacterPrompt(e.target.value)}
+              />
               </div>
             </>
           )}
@@ -1654,7 +2023,11 @@ export default function Home() {
               {isGeneratingCharacter
                 ? "Generating..."
                 : characterInputMode === "image"
-                ? "Convert to Pixel Art"
+                ? selectedVisualStyleIds.length > 1
+                  ? "Convert to Selected Styles"
+                  : "Convert to Chosen Style"
+                : selectedVisualStyleIds.length > 1
+                ? "Generate Style Candidates"
                 : "Generate Character"}
             </button>
           </div>
@@ -1664,9 +2037,84 @@ export default function Home() {
               <FalSpinner />
               <span className="loading-text">
                 {characterInputMode === "image"
-                  ? "Converting to pixel art..."
-                  : "Generating your character..."}
+                  ? "Converting to selected style candidates..."
+                  : "Generating style candidates..."}
               </span>
+            </div>
+          )}
+
+          {characterCandidates.length > 1 && (
+            <div style={{ marginTop: "1.25rem" }}>
+              <h3 style={{ fontSize: "1rem", color: "var(--text-primary)", marginBottom: "0.75rem" }}>
+                Choose Character Style
+              </h3>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "1rem" }}>
+                {characterCandidates.map((candidate) => {
+                  const selected = characterImageUrl === candidate.imageUrl;
+                  const isRegeneratingThis = regeneratingCharacterStyleId === candidate.styleId;
+                  return (
+                    <div
+                      key={`${candidate.styleId}-${candidate.imageUrl}`}
+                      style={{
+                        padding: "0.75rem",
+                        border: `2px solid ${selected ? "var(--accent-color)" : "var(--border-color)"}`,
+                        borderRadius: "8px",
+                        background: selected ? "rgba(143, 99, 255, 0.14)" : "var(--bg-secondary)",
+                        color: "var(--text-primary)",
+                        textAlign: "left",
+                      }}
+                    >
+                      <button
+                        onClick={() => useCharacterCandidate(candidate)}
+                        style={{
+                          width: "100%",
+                          border: "none",
+                          background: "transparent",
+                          padding: 0,
+                          margin: 0,
+                          cursor: "pointer",
+                          textAlign: "left",
+                          color: "inherit",
+                        }}
+                      >
+                        <img
+                          src={candidate.imageUrl}
+                          alt={`${candidate.styleLabel} character candidate`}
+                          style={{
+                            width: "100%",
+                            aspectRatio: "1 / 1",
+                            objectFit: "contain",
+                            borderRadius: "6px",
+                            background: "#fff",
+                            marginBottom: "0.65rem",
+                          }}
+                        />
+                      </button>
+                      <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>{candidate.styleLabel}</div>
+                      <div style={{ color: "var(--text-tertiary)", fontSize: "0.78rem", marginTop: "0.25rem" }}>
+                        {selected ? "Selected for sprite generation" : "Use this style"}
+                      </div>
+                      <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.75rem" }}>
+                        <button
+                          className={selected ? "btn btn-success" : "btn btn-secondary"}
+                          onClick={() => useCharacterCandidate(candidate)}
+                          style={{ flex: 1, fontSize: "0.78rem", padding: "0.4rem 0.6rem" }}
+                        >
+                          {selected ? "Selected" : "Use"}
+                        </button>
+                        <button
+                          className="btn btn-secondary"
+                          onClick={() => regenerateCharacterCandidate(candidate.styleId)}
+                          disabled={isGeneratingCharacter || regeneratingCharacterStyleId !== null}
+                          style={{ flex: 1, fontSize: "0.78rem", padding: "0.4rem 0.6rem" }}
+                        >
+                          {isRegeneratingThis ? "Regenerating..." : "Regen"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -1682,7 +2130,7 @@ export default function Home() {
                   onClick={generateCharacter}
                   disabled={isGeneratingCharacter}
                 >
-                  Regenerate
+                  {selectedVisualStyleIds.length > 1 ? "Regenerate Candidates" : "Regenerate"}
                 </button>
                 <button
                   className="btn btn-success"
@@ -2857,6 +3305,7 @@ export default function Home() {
               setCurrentStep(1);
               setCompletedSteps(new Set());
               setCharacterImageUrl(null);
+              setCharacterSourceImageUrl(null);
               setWalkSpriteSheetUrl(null);
               setJumpSpriteSheetUrl(null);
               setAttackSpriteSheetUrl(null);
@@ -2873,6 +3322,10 @@ export default function Home() {
               setInputImageUrl("");
               setCharacterInputMode("text");
               setGameMode("side-scroller");
+              setVisualStyleId("pixel-32");
+              setSelectedVisualStyleIds(["pixel-32"]);
+              setCustomVisualStyle("");
+              setCharacterCandidates([]);
               setBackgroundMode("default");
               setCustomBackgroundLayers({ layer1Url: null, layer2Url: null, layer3Url: null });
               setIsometricMapUrl(null);
