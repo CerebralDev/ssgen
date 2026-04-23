@@ -10,8 +10,9 @@ const IsometricSandbox = lazy(() => import("./components/IsometricSandbox"));
 // Scale defaults kept in sync with the sandbox components
 const DEFAULT_SIDE_SCROLLER_SCALES = { walk: 1, jump: 1, attack: 1.35, idle: 1 };
 const DEFAULT_ISOMETRIC_SCALES = {
-  walkDown: 1, walkUp: 1, walkSide: 1,
-  attackDown: 1, attackUp: 1, attackSide: 1.45,
+  walkDown: 1, walkUp: 1, walkSide: 1, walkDownRight: 1, walkUpRight: 1,
+  jump: 1,
+  attackDown: 1, attackUp: 1, attackSide: 1.45, attackDownRight: 1.2, attackUpRight: 1.2,
   idle: 1,
 };
 
@@ -50,6 +51,9 @@ type Step = 1 | 2 | 3 | 4 | 5 | 6;
 type GameMode = "side-scroller" | "isometric";
 type ImageModel = "nano-banana-pro" | "gpt-image-2";
 type GptImageQuality = "low" | "medium" | "high";
+type IsoMovementMode = "4-way" | "8-way";
+type IsoAction = "walk" | "jump" | "attack" | "idle";
+type IsoDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
 
 interface BoundingBox {
   x: number;
@@ -68,6 +72,29 @@ interface Frame {
   contentBounds: BoundingBox;
 }
 
+interface ZipFile {
+  name: string;
+  data: Uint8Array;
+}
+
+interface IsoSprite {
+  id: string;
+  label: string;
+  action: IsoAction;
+  direction: IsoDirection;
+  apiType: string;
+  generated: boolean;
+  sourceId?: string;
+  flipX?: boolean;
+  url: string | null;
+  bgRemovedUrl: string | null;
+  cachedUrl?: string | null;
+  cachedBgUrl?: string | null;
+  width?: number;
+  height?: number;
+  frames: Frame[];
+}
+
 interface CharacterCandidate {
   styleId: VisualStyleId;
   styleLabel: string;
@@ -77,12 +104,25 @@ interface CharacterCandidate {
   height?: number;
 }
 
+interface SpriteGenerationProgress {
+  total: number;
+  completed: number;
+  currentLabel: string | null;
+  completedLabels: string[];
+}
+
 interface FloatingPreview {
   label: string;
   src: string;
   x: number;
   y: number;
   caption?: string;
+}
+
+interface CancelledGenerationSummary {
+  completed: number;
+  total: number;
+  remaining: number;
 }
 
 interface CostEstimate {
@@ -97,19 +137,6 @@ interface CostEstimate {
 interface CacheInfo {
   dir: string;
   files: { name: string; relativePath: string; size: number; modifiedAt: string }[];
-}
-
-interface SpriteGenerationProgress {
-  total: number;
-  completed: number;
-  currentLabel: string | null;
-  completedLabels: string[];
-}
-
-interface CancelledGenerationSummary {
-  completed: number;
-  total: number;
-  remaining: number;
 }
 
 // Get bounding box of non-transparent pixels in image data
@@ -147,8 +174,262 @@ function getContentBounds(ctx: CanvasRenderingContext2D, width: number, height: 
   };
 }
 
+const textEncoder = new TextEncoder();
+let crcTable: Uint32Array | null = null;
+
+function getCrcTable() {
+  if (crcTable) return crcTable;
+  crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    crcTable[n] = c >>> 0;
+  }
+  return crcTable;
+}
+
+function crc32(data: Uint8Array) {
+  const table = getCrcTable();
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    crc = table[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function dataUrlToBytes(dataUrl: string) {
+  const base64 = dataUrl.split(",")[1] || "";
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function getDosDateTime() {
+  const now = new Date();
+  const time =
+    (now.getHours() << 11) |
+    (now.getMinutes() << 5) |
+    Math.floor(now.getSeconds() / 2);
+  const date =
+    ((now.getFullYear() - 1980) << 9) |
+    ((now.getMonth() + 1) << 5) |
+    now.getDate();
+  return { time, date };
+}
+
+function createZipBlob(files: ZipFile[]) {
+  const { time, date } = getDosDateTime();
+  const chunks: Uint8Array[] = [];
+  const centralDirectory: Uint8Array[] = [];
+  let offset = 0;
+
+  const writeUint16 = (view: DataView, viewOffset: number, value: number) => {
+    view.setUint16(viewOffset, value, true);
+  };
+  const writeUint32 = (view: DataView, viewOffset: number, value: number) => {
+    view.setUint32(viewOffset, value >>> 0, true);
+  };
+
+  files.forEach((file) => {
+    const nameBytes = textEncoder.encode(file.name);
+    const checksum = crc32(file.data);
+
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const localView = new DataView(localHeader.buffer);
+    writeUint32(localView, 0, 0x04034b50);
+    writeUint16(localView, 4, 20);
+    writeUint16(localView, 6, 0);
+    writeUint16(localView, 8, 0);
+    writeUint16(localView, 10, time);
+    writeUint16(localView, 12, date);
+    writeUint32(localView, 14, checksum);
+    writeUint32(localView, 18, file.data.length);
+    writeUint32(localView, 22, file.data.length);
+    writeUint16(localView, 26, nameBytes.length);
+    writeUint16(localView, 28, 0);
+    localHeader.set(nameBytes, 30);
+
+    chunks.push(localHeader, file.data);
+
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const centralView = new DataView(centralHeader.buffer);
+    writeUint32(centralView, 0, 0x02014b50);
+    writeUint16(centralView, 4, 20);
+    writeUint16(centralView, 6, 20);
+    writeUint16(centralView, 8, 0);
+    writeUint16(centralView, 10, 0);
+    writeUint16(centralView, 12, time);
+    writeUint16(centralView, 14, date);
+    writeUint32(centralView, 16, checksum);
+    writeUint32(centralView, 20, file.data.length);
+    writeUint32(centralView, 24, file.data.length);
+    writeUint16(centralView, 28, nameBytes.length);
+    writeUint16(centralView, 30, 0);
+    writeUint16(centralView, 32, 0);
+    writeUint16(centralView, 34, 0);
+    writeUint16(centralView, 36, 0);
+    writeUint32(centralView, 38, 0);
+    writeUint32(centralView, 42, offset);
+    centralHeader.set(nameBytes, 46);
+    centralDirectory.push(centralHeader);
+
+    offset += localHeader.length + file.data.length;
+  });
+
+  const centralDirectoryOffset = offset;
+  const centralDirectorySize = centralDirectory.reduce((sum, chunk) => sum + chunk.length, 0);
+  chunks.push(...centralDirectory);
+
+  const endRecord = new Uint8Array(22);
+  const endView = new DataView(endRecord.buffer);
+  writeUint32(endView, 0, 0x06054b50);
+  writeUint16(endView, 4, 0);
+  writeUint16(endView, 6, 0);
+  writeUint16(endView, 8, files.length);
+  writeUint16(endView, 10, files.length);
+  writeUint32(endView, 12, centralDirectorySize);
+  writeUint32(endView, 16, centralDirectoryOffset);
+  writeUint16(endView, 20, 0);
+  chunks.push(endRecord);
+
+  const blobParts: BlobPart[] = chunks.map((chunk) =>
+    chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength) as ArrayBuffer
+  );
+  return new Blob(blobParts, { type: "application/zip" });
+}
+
+const ISO_DIRECTION_LABELS: Record<IsoDirection, string> = {
+  N: "North",
+  NE: "North East",
+  E: "East",
+  SE: "South East",
+  S: "South",
+  SW: "South West",
+  W: "West",
+  NW: "North West",
+};
+
+const ISO_BASE_GENERATED: Array<Omit<IsoSprite, "url" | "bgRemovedUrl" | "frames">> = [
+  { id: "walk-S", label: "Walk South", action: "walk", direction: "S", apiType: "walk-down", generated: true },
+  { id: "walk-N", label: "Walk North", action: "walk", direction: "N", apiType: "walk-up", generated: true },
+  { id: "walk-E", label: "Walk East", action: "walk", direction: "E", apiType: "walk-side", generated: true },
+  { id: "walk-W", label: "Walk West", action: "walk", direction: "W", apiType: "walk-side", generated: false, sourceId: "walk-E", flipX: true },
+];
+
+const ISO_DIAGONAL_GENERATED: Array<Omit<IsoSprite, "url" | "bgRemovedUrl" | "frames">> = [
+  { id: "walk-SE", label: "Walk South East", action: "walk", direction: "SE", apiType: "walk-down-right", generated: true },
+  { id: "walk-SW", label: "Walk South West", action: "walk", direction: "SW", apiType: "walk-down-right", generated: false, sourceId: "walk-SE", flipX: true },
+  { id: "walk-NE", label: "Walk North East", action: "walk", direction: "NE", apiType: "walk-up-right", generated: true },
+  { id: "walk-NW", label: "Walk North West", action: "walk", direction: "NW", apiType: "walk-up-right", generated: false, sourceId: "walk-NE", flipX: true },
+];
+
+const ISO_ACTION_TYPES: Record<Exclude<IsoAction, "idle">, Record<IsoDirection, string>> = {
+  walk: {
+    S: "walk-down", N: "walk-up", E: "walk-side", W: "walk-side",
+    SE: "walk-down-right", SW: "walk-down-right", NE: "walk-up-right", NW: "walk-up-right",
+  },
+  jump: {
+    S: "jump-down", N: "jump-up", E: "jump-side", W: "jump-side",
+    SE: "jump-down-right", SW: "jump-down-right", NE: "jump-up-right", NW: "jump-up-right",
+  },
+  attack: {
+    S: "attack-down", N: "attack-up", E: "attack-side", W: "attack-side",
+    SE: "attack-down-right", SW: "attack-down-right", NE: "attack-up-right", NW: "attack-up-right",
+  },
+};
+
+function buildIsoSprites(options: {
+  movementMode: IsoMovementMode;
+  includeJump: boolean;
+  includeAttack: boolean;
+  includeIdle: boolean;
+}) {
+  const directions: IsoDirection[] = options.movementMode === "8-way"
+    ? ["S", "N", "E", "W", "SE", "SW", "NE", "NW"]
+    : ["S", "N", "E", "W"];
+  const generatedDirections = directions.filter((direction) => !["W", "SW", "NW"].includes(direction));
+  const specs: Array<Omit<IsoSprite, "url" | "bgRemovedUrl" | "frames">> = [
+    ...ISO_BASE_GENERATED,
+    ...(options.movementMode === "8-way" ? ISO_DIAGONAL_GENERATED : []),
+  ];
+
+  (["jump", "attack"] as const).forEach((action) => {
+    if ((action === "jump" && !options.includeJump) || (action === "attack" && !options.includeAttack)) return;
+    directions.forEach((direction) => {
+      const sourceDirection = direction === "W" ? "E" : direction === "SW" ? "SE" : direction === "NW" ? "NE" : undefined;
+      specs.push({
+        id: `${action}-${direction}`,
+        label: `${action === "jump" ? "Jump" : "Attack"} ${ISO_DIRECTION_LABELS[direction]}`,
+        action,
+        direction,
+        apiType: ISO_ACTION_TYPES[action][direction],
+        generated: generatedDirections.includes(direction),
+        sourceId: sourceDirection ? `${action}-${sourceDirection}` : undefined,
+        flipX: Boolean(sourceDirection),
+      });
+    });
+  });
+
+  if (options.includeIdle) {
+    specs.push({
+      id: "idle-S",
+      label: "Idle",
+      action: "idle",
+      direction: "S",
+      apiType: "idle-iso",
+      generated: true,
+    });
+  }
+
+  return specs.map((spec) => ({ ...spec, url: null, bgRemovedUrl: null, frames: [] }));
+}
+
+function getGeneratedIsoCount(options: {
+  movementMode: IsoMovementMode;
+  includeJump: boolean;
+  includeAttack: boolean;
+  includeIdle: boolean;
+}) {
+  return buildIsoSprites(options).filter((sprite) => sprite.generated).length;
+}
+
 function formatCost(amount: number) {
   return `$${amount.toFixed(2)}`;
+}
+
+function isLocalUrl(url: string | null | undefined) {
+  return Boolean(url && (url.startsWith("/") || url.includes("localhost") || url.startsWith("data:")));
+}
+
+function isAbortLikeError(error: unknown) {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+function flipDataUrlHorizontal(dataUrl: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = img.naturalWidth || img.width;
+      canvas.height = img.naturalHeight || img.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        reject(new Error("Could not create canvas for mirrored image"));
+        return;
+      }
+      ctx.translate(canvas.width, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(img, 0, 0);
+      resolve(canvas.toDataURL("image/png"));
+    };
+    img.onerror = () => reject(new Error("Could not load image for mirroring"));
+    img.src = dataUrl;
+  });
 }
 
 export default function Home() {
@@ -166,6 +447,12 @@ export default function Home() {
   const [visualStyleId, setVisualStyleId] = useState<VisualStyleId>("pixel-32");
   const [selectedVisualStyleIds, setSelectedVisualStyleIds] = useState<VisualStyleId[]>(["pixel-32"]);
   const [customVisualStyle, setCustomVisualStyle] = useState("");
+  const [isoMovementMode, setIsoMovementMode] = useState<IsoMovementMode>("4-way");
+  const [isoIncludeJump, setIsoIncludeJump] = useState(false);
+  const [isoIncludeAttack, setIsoIncludeAttack] = useState(false);
+  const [isoIncludeIdle, setIsoIncludeIdle] = useState(false);
+  const [promptEnhancement, setPromptEnhancement] = useState("");
+  const [regeneratePromptEnhancement, setRegeneratePromptEnhancement] = useState("");
   const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null);
   const [cacheInfo, setCacheInfo] = useState<CacheInfo | null>(null);
   const [cacheDirInput, setCacheDirInput] = useState("");
@@ -174,10 +461,19 @@ export default function Home() {
   const [generationSessionId, setGenerationSessionId] = useState(() => `session-${Date.now()}`);
   const [stylePreview, setStylePreview] = useState<{ label: string; src: string } | null>(null);
   const [floatingPreview, setFloatingPreview] = useState<FloatingPreview | null>(null);
-  const [regeneratingCharacterStyleId, setRegeneratingCharacterStyleId] = useState<VisualStyleId | null>(null);
+  const [attackPromptModifier, setAttackPromptModifier] = useState("");
   const [spriteGenerationProgress, setSpriteGenerationProgress] = useState<SpriteGenerationProgress | null>(null);
+  const [regeneratingCharacterStyleId, setRegeneratingCharacterStyleId] = useState<VisualStyleId | null>(null);
   const [showCancelGenerationConfirm, setShowCancelGenerationConfirm] = useState(false);
   const [cancelledGenerationSummary, setCancelledGenerationSummary] = useState<CancelledGenerationSummary | null>(null);
+  const selectedVisualStyles = VISUAL_STYLES.filter((style) => selectedVisualStyleIds.includes(style.id));
+  const visualStyleRequest = { visualStyleId, customVisualStyle };
+  const spriteGenerationCancelledRef = useRef(false);
+  const spriteGenerationControllerRef = useRef<AbortController | null>(null);
+  const pendingIsoSpecsRef = useRef<IsoSprite[]>([]);
+  const partialGeneratedSpritesRef = useRef<IsoSprite[]>([]);
+  const pendingSideTypesRef = useRef<Array<"walk" | "jump" | "attack" | "idle">>([]);
+  const generatedSideResultsRef = useRef<Partial<Record<"walk" | "jump" | "attack" | "idle", string>>>({});
 
   // Per-sprite manual scale multipliers for the sandbox
   const [sideScrollerScales, setSideScrollerScales] = useState(DEFAULT_SIDE_SCROLLER_SCALES);
@@ -204,6 +500,7 @@ export default function Home() {
   const [attackSpriteSheetUrl, setAttackSpriteSheetUrl] = useState<string | null>(null);
   const [idleSpriteSheetUrl, setIdleSpriteSheetUrl] = useState<string | null>(null);
   const [isGeneratingSpriteSheet, setIsGeneratingSpriteSheet] = useState(false);
+  const [isoSprites, setIsoSprites] = useState<IsoSprite[]>([]);
 
   // Step 3: Background removal (walk + jump + attack + idle)
   const [walkBgRemovedUrl, setWalkBgRemovedUrl] = useState<string | null>(null);
@@ -294,23 +591,6 @@ export default function Home() {
 
   // Error handling
   const [error, setError] = useState<string | null>(null);
-  const selectedVisualStyles = VISUAL_STYLES.filter((style) => selectedVisualStyleIds.includes(style.id));
-  const perImageEstimate = costEstimate?.perImage || 0;
-  const characterCandidateCount = Math.max(1, selectedVisualStyleIds.length);
-  const characterCandidateCost = characterCandidateCount * perImageEstimate;
-  const spriteGenerationCount = gameMode === "isometric" ? 7 : 4;
-  const spriteGenerationCost = spriteGenerationCount * perImageEstimate;
-  const priceLabel = costEstimate
-    ? `${costEstimate.model}${imageModel === "gpt-image-2" ? ` (${gptImageQuality})` : ""}`
-    : imageModel === "gpt-image-2"
-    ? `GPT-Image-2 (${gptImageQuality})`
-    : "Nano Banana Pro";
-  const spriteGenerationCancelledRef = useRef(false);
-  const spriteGenerationControllerRef = useRef<AbortController | null>(null);
-  const pendingSideTypesRef = useRef<Array<"walk" | "jump" | "attack" | "idle">>([]);
-  const generatedSideResultsRef = useRef<Partial<Record<"walk" | "jump" | "attack" | "idle", string>>>({});
-  const pendingIsoTypesRef = useRef<string[]>([]);
-  const generatedIsoResultsRef = useRef<Record<string, string>>({});
 
   // Initialize walk divider positions when grid changes
   useEffect(() => {
@@ -445,6 +725,47 @@ export default function Home() {
     img.src = bgRemovedUrl;
   }, []);
 
+  const extractFramesFromUrl = useCallback((bgRemovedUrl: string): Promise<{ frames: Frame[]; width: number; height: number }> => {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        const frames: Frame[] = [];
+        const cols = 2;
+        const rows = 2;
+        for (let row = 0; row < rows; row++) {
+          for (let col = 0; col < cols; col++) {
+            const startX = Math.round((col / cols) * img.naturalWidth);
+            const endX = Math.round(((col + 1) / cols) * img.naturalWidth);
+            const startY = Math.round((row / rows) * img.naturalHeight);
+            const endY = Math.round(((row + 1) / rows) * img.naturalHeight);
+            const frameWidth = endX - startX;
+            const frameHeight = endY - startY;
+            const canvas = document.createElement("canvas");
+            canvas.width = frameWidth;
+            canvas.height = frameHeight;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(img, startX, startY, frameWidth, frameHeight, 0, 0, frameWidth, frameHeight);
+              const contentBounds = getContentBounds(ctx, frameWidth, frameHeight);
+              frames.push({
+                dataUrl: canvas.toDataURL("image/png"),
+                x: startX,
+                y: startY,
+                width: frameWidth,
+                height: frameHeight,
+                contentBounds,
+              });
+            }
+          }
+        }
+        resolve({ frames, width: img.naturalWidth, height: img.naturalHeight });
+      };
+      img.onerror = () => reject(new Error("Failed to load sprite sheet for frame extraction"));
+      img.src = bgRemovedUrl;
+    });
+  }, []);
+
   useEffect(() => {
     if (isoAttackDownBgUrl) autoExtractFrames(isoAttackDownBgUrl, setIsoAttackDownFrames, setIsoAttackDownDimensions);
   }, [isoAttackDownBgUrl, autoExtractFrames]);
@@ -460,6 +781,31 @@ export default function Home() {
   useEffect(() => {
     if (isoIdleBgUrl) autoExtractFrames(isoIdleBgUrl, setIsoIdleFrames, setIsoIdleDimensions);
   }, [isoIdleBgUrl, autoExtractFrames]);
+
+  useEffect(() => {
+    if (gameMode !== "isometric") return;
+    const pending = isoSprites.filter((sprite) => sprite.bgRemovedUrl && sprite.frames.length === 0);
+    if (pending.length === 0) return;
+    let cancelled = false;
+    Promise.all(pending.map(async (sprite) => {
+      const extracted = await extractFramesFromUrl(sprite.bgRemovedUrl!);
+      return { id: sprite.id, ...extracted };
+    }))
+      .then((results) => {
+        if (cancelled) return;
+        setIsoSprites((prev) => prev.map((sprite) => {
+          const result = results.find((item) => item.id === sprite.id);
+          if (result) return { ...sprite, frames: result.frames, width: result.width, height: result.height };
+          const source = results.find((item) => item.id === sprite.sourceId);
+          if (source) return { ...sprite, frames: source.frames, width: source.width, height: source.height };
+          return sprite;
+        }));
+      })
+      .catch((err) => setError(err instanceof Error ? err.message : "Failed to extract isometric frames"));
+    return () => {
+      cancelled = true;
+    };
+  }, [gameMode, isoSprites, extractFramesFromUrl]);
 
   // Animation loop (uses walk frames for preview)
   useEffect(() => {
@@ -544,6 +890,88 @@ export default function Home() {
 
   // Sandbox keyboard controls and game loop are now handled inside PixiSandbox component
 
+  const isoGeneratedCount = getGeneratedIsoCount({
+    movementMode: isoMovementMode,
+    includeJump: isoIncludeJump,
+    includeAttack: isoIncludeAttack,
+    includeIdle: isoIncludeIdle,
+  });
+  const perImageEstimate = costEstimate?.perImage || 0;
+  const priceLabel = costEstimate
+    ? `${costEstimate.model}${imageModel === "gpt-image-2" ? ` (${gptImageQuality})` : ""}`
+    : imageModel === "gpt-image-2"
+    ? `GPT-Image-2 (${gptImageQuality})`
+    : "Nano Banana Pro";
+  const characterCandidateCount = Math.max(1, selectedVisualStyleIds.length);
+  const characterCandidateCost = characterCandidateCount * perImageEstimate;
+  const isoDirectionalGeneratedCount = isoMovementMode === "8-way" ? 5 : 3;
+  const spriteCostLines = gameMode === "isometric"
+    ? [
+        { label: `${isoMovementMode} walk sheets`, count: isoDirectionalGeneratedCount },
+        ...(isoIncludeJump ? [{ label: `${isoMovementMode} jump sheets`, count: isoDirectionalGeneratedCount }] : []),
+        ...(isoIncludeAttack ? [{ label: `${isoMovementMode} attack sheets`, count: isoDirectionalGeneratedCount }] : []),
+        ...(isoIncludeIdle ? [{ label: "Idle sheet", count: 1 }] : []),
+      ]
+    : [
+        { label: "Walk sheet", count: 1 },
+        { label: "Jump sheet", count: 1 },
+        { label: "Attack sheet", count: 1 },
+        { label: "Idle sheet", count: 1 },
+      ];
+  const spriteGenerationCount = spriteCostLines.reduce((sum, line) => sum + line.count, 0);
+  const spriteGenerationCost = spriteGenerationCount * perImageEstimate;
+
+  const refreshCacheInfo = useCallback(async () => {
+    try {
+      const response = await fetch("/api/cache");
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to read cache");
+      setCacheInfo(data);
+      setCacheDirInput(data.dir || "");
+    } catch (err) {
+      setCacheStatus(err instanceof Error ? err.message : "Failed to read cache");
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshCacheInfo();
+  }, [refreshCacheInfo]);
+
+  useEffect(() => {
+    const imageCount = gameMode === "isometric" ? isoGeneratedCount : 4;
+    fetch("/api/estimate-cost", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ imageModel, gptImageQuality, imageCount }),
+    })
+      .then((response) => response.json())
+      .then((data) => setCostEstimate(data))
+      .catch(() => setCostEstimate(null));
+  }, [gameMode, imageModel, gptImageQuality, isoGeneratedCount]);
+
+  const cacheImage = async (imageUrl: string, spriteId: string, stage: "generated" | "background-removed") => {
+    try {
+      const response = await fetch("/api/cache", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save",
+          imageUrl,
+          sessionId: generationSessionId,
+          model: imageModel,
+          spriteId,
+          stage,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to cache image");
+      refreshCacheInfo();
+      return data.url as string;
+    } catch {
+      return null;
+    }
+  };
+
   const prefetchImage = useCallback((imageUrl: string | null | undefined) => {
     if (!imageUrl) return;
     const img = new Image();
@@ -571,56 +999,6 @@ export default function Home() {
   const hideFloatingPreview = useCallback(() => {
     setFloatingPreview(null);
   }, []);
-
-  const refreshCacheInfo = useCallback(async () => {
-    try {
-      const response = await fetch("/api/cache");
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Failed to read cache");
-      setCacheInfo(data);
-      setCacheDirInput(data.dir || "");
-    } catch (err) {
-      setCacheStatus(err instanceof Error ? err.message : "Failed to read cache");
-    }
-  }, []);
-
-  useEffect(() => {
-    refreshCacheInfo();
-  }, [refreshCacheInfo]);
-
-  useEffect(() => {
-    fetch("/api/estimate-cost", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ imageModel, gptImageQuality, imageCount: spriteGenerationCount }),
-    })
-      .then((response) => response.json())
-      .then((data) => setCostEstimate(data))
-      .catch(() => setCostEstimate(null));
-  }, [imageModel, gptImageQuality, spriteGenerationCount]);
-
-  const cacheImage = async (imageUrl: string, spriteId: string, stage: "generated" | "background-removed") => {
-    try {
-      const response = await fetch("/api/cache", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "save",
-          imageUrl,
-          sessionId: generationSessionId,
-          model: imageModel,
-          spriteId,
-          stage,
-        }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Failed to cache image");
-      refreshCacheInfo();
-      return data.url as string;
-    } catch {
-      return null;
-    }
-  };
 
   const updateCacheDir = async () => {
     setCacheStatus(null);
@@ -665,8 +1043,21 @@ export default function Home() {
     }
   };
 
-  const isAbortLikeError = (error: unknown) =>
-    error instanceof DOMException && error.name === "AbortError";
+  const toggleVisualStyleCandidate = (styleId: VisualStyleId) => {
+    setSelectedVisualStyleIds((prev) => {
+      if (prev.includes(styleId)) {
+        return prev.length === 1 ? prev : prev.filter((id) => id !== styleId);
+      }
+      return [...prev, styleId];
+    });
+  };
+
+  const useCharacterCandidate = (candidate: CharacterCandidate) => {
+    setCharacterImageUrl(candidate.imageUrl);
+    setCharacterSourceImageUrl(candidate.sourceImageUrl);
+    setVisualStyleId(candidate.styleId);
+    setError(null);
+  };
 
   const beginSpriteGenerationProgress = (labels: string[]) => {
     setSpriteGenerationProgress({
@@ -693,34 +1084,85 @@ export default function Home() {
     setSpriteGenerationProgress(null);
   };
 
-  const commitSideSprites = (results: Partial<Record<"walk" | "jump" | "attack" | "idle", string>>) => {
+  const commitIsoSprites = useCallback((specs: IsoSprite[], generatedSprites: IsoSprite[]) => {
+    const mergedSprites = specs.map((sprite) => {
+      const generated = generatedSprites.find((candidate) => candidate.id === sprite.id);
+      if (generated) return generated;
+      const source = generatedSprites.find((candidate) => candidate.id === sprite.sourceId);
+      return {
+        ...sprite,
+        url: source?.url || null,
+        cachedUrl: source?.cachedUrl || null,
+      };
+    });
+    setIsoSprites(mergedSprites);
+
+    const walkSouth = mergedSprites.find((sprite) => sprite.id === "walk-S")?.url || null;
+    const walkNorth = mergedSprites.find((sprite) => sprite.id === "walk-N")?.url || null;
+    const walkEast = mergedSprites.find((sprite) => sprite.id === "walk-E")?.url || null;
+    setWalkSpriteSheetUrl(walkSouth);
+    setJumpSpriteSheetUrl(walkNorth);
+    setAttackSpriteSheetUrl(walkEast);
+    setIdleSpriteSheetUrl(walkEast);
+    return mergedSprites;
+  }, []);
+
+  const commitSideSprites = useCallback((results: Partial<Record<"walk" | "jump" | "attack" | "idle", string>>) => {
     if (results.walk) setWalkSpriteSheetUrl(results.walk);
     if (results.jump) setJumpSpriteSheetUrl(results.jump);
     if (results.attack) setAttackSpriteSheetUrl(results.attack);
     if (results.idle) setIdleSpriteSheetUrl(results.idle);
+  }, []);
+
+  const getIsoReferenceUrls = (sprite: IsoSprite, sourceSprites: IsoSprite[]) => {
+    const refs: string[] = [];
+    const addIfRemote = (url?: string | null) => {
+      if (url && !isLocalUrl(url) && !refs.includes(url)) refs.push(url);
+    };
+
+    if (sprite.action === "jump") {
+      addIfRemote(sourceSprites.find((candidate) => candidate.action === "walk" && candidate.direction === sprite.direction)?.url);
+    } else if (sprite.action === "attack") {
+      addIfRemote(sourceSprites.find((candidate) => candidate.action === "walk" && candidate.direction === sprite.direction)?.url);
+      if (sprite.direction !== "S") {
+        addIfRemote(sourceSprites.find((candidate) => candidate.id === "attack-S")?.url);
+      }
+    } else if (sprite.action === "idle") {
+      addIfRemote(sourceSprites.find((candidate) => candidate.id === "walk-S")?.url);
+    }
+
+    return refs.length ? refs : undefined;
   };
 
-  const commitIsoSprites = (results: Record<string, string>) => {
-    if (results["walk-down"]) setWalkSpriteSheetUrl(results["walk-down"]);
-    if (results["walk-up"]) setJumpSpriteSheetUrl(results["walk-up"]);
-    if (results["walk-side"]) {
-      setAttackSpriteSheetUrl(results["walk-side"]);
-      setIdleSpriteSheetUrl(results["walk-side"]);
+  const getSideScrollerReferenceUrls = (type: "walk" | "jump" | "attack" | "idle") => {
+    const refs: string[] = [];
+    const addIfRemote = (url?: string | null) => {
+      if (url && !isLocalUrl(url) && !refs.includes(url)) refs.push(url);
+    };
+
+    if (type === "jump" || type === "attack" || type === "idle") {
+      addIfRemote(walkSpriteSheetUrl);
     }
-    if (results["attack-down"]) setIsoAttackDownUrl(results["attack-down"]);
-    if (results["attack-up"]) setIsoAttackUpUrl(results["attack-up"]);
-    if (results["attack-side"]) setIsoAttackSideUrl(results["attack-side"]);
-    if (results["idle-iso"]) setIsoIdleUrl(results["idle-iso"]);
+    if (type === "attack") {
+      addIfRemote(jumpSpriteSheetUrl);
+    }
+    if (type === "idle") {
+      addIfRemote(jumpSpriteSheetUrl);
+    }
+
+    return refs.length ? refs : undefined;
   };
 
   const generateSpriteAsset = async ({
     type,
     label,
     referenceImageUrls,
+    promptText,
   }: {
     type: string;
     label: string;
     referenceImageUrls?: string[];
+    promptText?: string;
   }) => {
     const controller = new AbortController();
     spriteGenerationControllerRef.current = controller;
@@ -734,8 +1176,9 @@ export default function Home() {
         referenceImageUrls,
         imageModel,
         gptImageQuality,
-        visualStyleId,
-        customVisualStyle,
+        ...visualStyleRequest,
+        promptEnhancement: promptText,
+        attackPromptModifier,
       }),
     });
 
@@ -743,23 +1186,13 @@ export default function Home() {
     if (!response.ok) {
       throw new Error(data.error || `Failed to generate ${label}`);
     }
-    return data.imageUrl as string;
-  };
 
-  const toggleVisualStyleCandidate = (styleId: VisualStyleId) => {
-    setSelectedVisualStyleIds((prev) => {
-      if (prev.includes(styleId)) {
-        return prev.length === 1 ? prev : prev.filter((id) => id !== styleId);
-      }
-      return [...prev, styleId];
-    });
-  };
-
-  const useCharacterCandidate = (candidate: CharacterCandidate) => {
-    setCharacterImageUrl(candidate.imageUrl);
-    setCharacterSourceImageUrl(candidate.sourceImageUrl);
-    setVisualStyleId(candidate.styleId);
-    setError(null);
+    const cachedUrl = await cacheImage(data.imageUrl, type, "generated");
+    prefetchImage(cachedUrl || data.imageUrl);
+    return {
+      imageUrl: data.imageUrl as string,
+      cachedUrl: cachedUrl || null,
+    };
   };
 
   // API calls
@@ -788,52 +1221,35 @@ export default function Home() {
     }
 
     try {
-      const candidates = await Promise.all(
-        styleIds.map(async (styleId) => {
-          const style = VISUAL_STYLES.find((candidateStyle) => candidateStyle.id === styleId) || VISUAL_STYLES[0];
-          const requestBody =
-            characterInputMode === "image"
-              ? {
-                  imageUrl: inputImageUrl,
-                  prompt: characterPrompt || undefined,
-                  imageModel,
-                  gptImageQuality,
-                  visualStyleId: style.id,
-                  customVisualStyle,
-                }
-              : {
-                  prompt: characterPrompt,
-                  imageModel,
-                  gptImageQuality,
-                  visualStyleId: style.id,
-                  customVisualStyle,
-                };
+      const candidates = await Promise.all(styleIds.map(async (styleId) => {
+        const style = VISUAL_STYLES.find((candidateStyle) => candidateStyle.id === styleId) || VISUAL_STYLES[0];
+        const requestBody = characterInputMode === "image"
+          ? { imageUrl: inputImageUrl, prompt: characterPrompt || undefined, imageModel, gptImageQuality, visualStyleId: style.id, customVisualStyle }
+          : { prompt: characterPrompt, imageModel, gptImageQuality, visualStyleId: style.id, customVisualStyle };
 
-          const response = await fetch("/api/generate-character", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(requestBody),
-          });
+        const response = await fetch("/api/generate-character", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(requestBody),
+        });
 
-          const data = await response.json();
+        const data = await response.json();
 
-          if (!response.ok) {
-            throw new Error(data.error || `Failed to generate ${style.label}`);
-          }
+        if (!response.ok) {
+          throw new Error(data.error || `Failed to generate ${style.label}`);
+        }
 
-          const cachedUrl = await cacheImage(data.imageUrl, `character-${style.id}`, "generated");
-          prefetchImage(cachedUrl || data.imageUrl);
-
-          return {
-            styleId: style.id,
-            styleLabel: style.label,
-            imageUrl: (cachedUrl || data.imageUrl) as string,
-            sourceImageUrl: data.imageUrl as string,
-            width: data.width,
-            height: data.height,
-          };
-        })
-      );
+        const cachedUrl = await cacheImage(data.imageUrl, `character-${style.id}`, "generated");
+        prefetchImage(cachedUrl || data.imageUrl);
+        return {
+          styleId: style.id,
+          styleLabel: style.label,
+          imageUrl: cachedUrl || data.imageUrl,
+          sourceImageUrl: data.imageUrl,
+          width: data.width,
+          height: data.height,
+        };
+      }));
 
       if (mode === "replace-all") {
         setCharacterCandidates(candidates);
@@ -879,55 +1295,64 @@ export default function Home() {
     setError(null);
     setCancelledGenerationSummary(null);
     spriteGenerationCancelledRef.current = false;
+    pendingIsoSpecsRef.current = [];
+    partialGeneratedSpritesRef.current = [];
     pendingSideTypesRef.current = [];
     generatedSideResultsRef.current = {};
-    pendingIsoTypesRef.current = [];
-    generatedIsoResultsRef.current = {};
     setIsGeneratingSpriteSheet(true);
 
     try {
       if (gameMode === "isometric") {
-        const tasks = [
-          { key: "walk-down", label: "Walk Down" },
-          { key: "walk-up", label: "Walk Up" },
-          { key: "walk-side", label: "Walk Side" },
-          { key: "attack-down", label: "Attack Down" },
-          { key: "idle-iso", label: "Idle" },
-          { key: "attack-up", label: "Attack Up" },
-          { key: "attack-side", label: "Attack Side" },
-        ] as const;
-        pendingIsoTypesRef.current = tasks.map((task) => task.key);
-        beginSpriteGenerationProgress(tasks.map((task) => task.label));
-
-        const generatedResults: Record<string, string> = {};
-        for (let index = 0; index < tasks.length; index += 1) {
-          if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
-          const task = tasks[index];
-          const refs =
-            task.key === "attack-up" || task.key === "attack-side"
-              ? generatedResults["attack-down"]
-                ? [generatedResults["attack-down"]]
-                : undefined
-              : undefined;
-          const imageUrl = await generateSpriteAsset({
-            type: task.key,
-            label: task.label,
-            referenceImageUrls: refs,
+        const sessionId = `session-${Date.now()}`;
+        setGenerationSessionId(sessionId);
+        const specs = buildIsoSprites({
+          movementMode: isoMovementMode,
+          includeJump: isoIncludeJump,
+          includeAttack: isoIncludeAttack,
+          includeIdle: isoIncludeIdle,
+        });
+        const generatedSpecs = specs.filter((sprite) => sprite.generated);
+        const orderedSpecs = [
+          ...generatedSpecs.filter((sprite) => sprite.action === "walk"),
+          ...generatedSpecs.filter((sprite) => sprite.action === "jump"),
+          ...generatedSpecs.filter((sprite) => sprite.id === "attack-S"),
+          ...generatedSpecs.filter((sprite) => sprite.action === "attack" && sprite.id !== "attack-S"),
+          ...generatedSpecs.filter((sprite) => sprite.action === "idle"),
+        ];
+        pendingIsoSpecsRef.current = orderedSpecs;
+        beginSpriteGenerationProgress(orderedSpecs.map((sprite) => sprite.label));
+        const generatedSprites: IsoSprite[] = [];
+        for (let index = 0; index < orderedSpecs.length; index += 1) {
+          if (spriteGenerationCancelledRef.current) {
+            throw new DOMException("Cancelled", "AbortError");
+          }
+          const sprite = orderedSpecs[index];
+          const result = await generateSpriteAsset({
+            type: sprite.apiType,
+            label: sprite.label,
+            referenceImageUrls: getIsoReferenceUrls(sprite, generatedSprites),
+            promptText: promptEnhancement,
           });
-          generatedResults[task.key] = imageUrl;
-          generatedIsoResultsRef.current = { ...generatedResults };
-          pendingIsoTypesRef.current = tasks.slice(index + 1).map((item) => item.key);
-          advanceSpriteGenerationProgress(task.label, tasks[index + 1]?.label || null);
+          generatedSprites.push({
+            ...sprite,
+            url: result.imageUrl,
+            cachedUrl: result.cachedUrl,
+          });
+          partialGeneratedSpritesRef.current = [...generatedSprites];
+          pendingIsoSpecsRef.current = orderedSpecs.slice(index + 1);
+          advanceSpriteGenerationProgress(
+            sprite.label,
+            orderedSpecs[index + 1]?.label || null
+          );
         }
-        commitIsoSprites(generatedResults);
+        commitIsoSprites(specs, generatedSprites);
       } else {
         const labels = ["Walk", "Jump", "Attack", "Idle"];
         pendingSideTypesRef.current = ["walk", "jump", "attack", "idle"];
         beginSpriteGenerationProgress(labels);
-
         const walkResult = await generateSpriteAsset({ type: "walk", label: "Walk" });
-        setWalkSpriteSheetUrl(walkResult);
-        generatedSideResultsRef.current.walk = walkResult;
+        setWalkSpriteSheetUrl(walkResult.imageUrl);
+        generatedSideResultsRef.current.walk = walkResult.imageUrl;
         pendingSideTypesRef.current = ["jump", "attack", "idle"];
         advanceSpriteGenerationProgress("Walk", "Jump");
 
@@ -935,10 +1360,10 @@ export default function Home() {
         const jumpResult = await generateSpriteAsset({
           type: "jump",
           label: "Jump",
-          referenceImageUrls: [walkResult],
+          referenceImageUrls: [walkResult.imageUrl],
         });
-        setJumpSpriteSheetUrl(jumpResult);
-        generatedSideResultsRef.current.jump = jumpResult;
+        setJumpSpriteSheetUrl(jumpResult.imageUrl);
+        generatedSideResultsRef.current.jump = jumpResult.imageUrl;
         pendingSideTypesRef.current = ["attack", "idle"];
         advanceSpriteGenerationProgress("Jump", "Attack");
 
@@ -946,10 +1371,10 @@ export default function Home() {
         const attackResult = await generateSpriteAsset({
           type: "attack",
           label: "Attack",
-          referenceImageUrls: [walkResult, jumpResult],
+          referenceImageUrls: [walkResult.imageUrl, jumpResult.imageUrl],
         });
-        setAttackSpriteSheetUrl(attackResult);
-        generatedSideResultsRef.current.attack = attackResult;
+        setAttackSpriteSheetUrl(attackResult.imageUrl);
+        generatedSideResultsRef.current.attack = attackResult.imageUrl;
         pendingSideTypesRef.current = ["idle"];
         advanceSpriteGenerationProgress("Attack", "Idle");
 
@@ -957,10 +1382,10 @@ export default function Home() {
         const idleResult = await generateSpriteAsset({
           type: "idle",
           label: "Idle",
-          referenceImageUrls: [walkResult, jumpResult],
+          referenceImageUrls: [walkResult.imageUrl, jumpResult.imageUrl],
         });
-        setIdleSpriteSheetUrl(idleResult);
-        generatedSideResultsRef.current.idle = idleResult;
+        setIdleSpriteSheetUrl(idleResult.imageUrl);
+        generatedSideResultsRef.current.idle = idleResult.imageUrl;
         pendingSideTypesRef.current = [];
         advanceSpriteGenerationProgress("Idle", null);
       }
@@ -970,11 +1395,17 @@ export default function Home() {
     } catch (err) {
       if (isAbortLikeError(err) || spriteGenerationCancelledRef.current) {
         if (gameMode === "isometric") {
-          commitIsoSprites(generatedIsoResultsRef.current);
+          const specs = buildIsoSprites({
+            movementMode: isoMovementMode,
+            includeJump: isoIncludeJump,
+            includeAttack: isoIncludeAttack,
+            includeIdle: isoIncludeIdle,
+          });
+          commitIsoSprites(specs, partialGeneratedSpritesRef.current);
         } else {
           commitSideSprites(generatedSideResultsRef.current);
         }
-        const completed = Object.keys(generatedIsoResultsRef.current).length || Object.keys(generatedSideResultsRef.current).length;
+        const completed = partialGeneratedSpritesRef.current.length || Object.keys(generatedSideResultsRef.current).length;
         const total = spriteGenerationProgress?.total || 0;
         setCancelledGenerationSummary({
           completed,
@@ -1004,43 +1435,41 @@ export default function Home() {
     setCancelledGenerationSummary(null);
     spriteGenerationCancelledRef.current = false;
     setIsGeneratingSpriteSheet(true);
-
     try {
       if (gameMode === "isometric") {
-        const labelMap: Record<string, string> = {
-          "walk-down": "Walk Down",
-          "walk-up": "Walk Up",
-          "walk-side": "Walk Side",
-          "attack-down": "Attack Down",
-          "attack-up": "Attack Up",
-          "attack-side": "Attack Side",
-          "idle-iso": "Idle",
-        };
-        const existing = { ...generatedIsoResultsRef.current };
-        const remaining = [...pendingIsoTypesRef.current];
+        const remainingSpecs = pendingIsoSpecsRef.current;
+        const generatedSprites = [...partialGeneratedSpritesRef.current];
+        beginSpriteGenerationProgress([
+          ...generatedSprites.map((sprite) => sprite.label),
+          ...remainingSpecs.map((sprite) => sprite.label),
+        ]);
         setSpriteGenerationProgress({
-          total: Object.keys(existing).length + remaining.length,
-          completed: Object.keys(existing).length,
-          currentLabel: remaining[0] ? labelMap[remaining[0]] : null,
-          completedLabels: Object.keys(existing).map((key) => labelMap[key]),
+          total: generatedSprites.length + remainingSpecs.length,
+          completed: generatedSprites.length,
+          currentLabel: remainingSpecs[0]?.label || null,
+          completedLabels: generatedSprites.map((sprite) => sprite.label),
         });
-        for (let index = 0; index < remaining.length; index += 1) {
+        for (let index = 0; index < remainingSpecs.length; index += 1) {
           if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
-          const type = remaining[index];
-          const label = labelMap[type];
-          const refs =
-            type === "attack-up" || type === "attack-side"
-              ? existing["attack-down"]
-                ? [existing["attack-down"]]
-                : undefined
-              : undefined;
-          const imageUrl = await generateSpriteAsset({ type, label, referenceImageUrls: refs });
-          existing[type] = imageUrl;
-          generatedIsoResultsRef.current = { ...existing };
-          pendingIsoTypesRef.current = remaining.slice(index + 1);
-          advanceSpriteGenerationProgress(label, remaining[index + 1] ? labelMap[remaining[index + 1]] : null);
+          const sprite = remainingSpecs[index];
+          const result = await generateSpriteAsset({
+            type: sprite.apiType,
+            label: sprite.label,
+            referenceImageUrls: getIsoReferenceUrls(sprite, generatedSprites),
+            promptText: promptEnhancement,
+          });
+          generatedSprites.push({ ...sprite, url: result.imageUrl, cachedUrl: result.cachedUrl });
+          partialGeneratedSpritesRef.current = [...generatedSprites];
+          pendingIsoSpecsRef.current = remainingSpecs.slice(index + 1);
+          advanceSpriteGenerationProgress(sprite.label, remainingSpecs[index + 1]?.label || null);
         }
-        commitIsoSprites(existing);
+        const specs = buildIsoSprites({
+          movementMode: isoMovementMode,
+          includeJump: isoIncludeJump,
+          includeAttack: isoIncludeAttack,
+          includeIdle: isoIncludeIdle,
+        });
+        commitIsoSprites(specs, generatedSprites);
       } else {
         const existing = generatedSideResultsRef.current;
         const remaining = pendingSideTypesRef.current;
@@ -1058,19 +1487,14 @@ export default function Home() {
             type === "walk"
               ? undefined
               : type === "jump"
-              ? existing.walk
-                ? [existing.walk]
-                : undefined
+              ? existing.walk ? [existing.walk] : undefined
               : [existing.walk, existing.jump].filter(Boolean) as string[];
           const label = type[0].toUpperCase() + type.slice(1);
-          const imageUrl = await generateSpriteAsset({ type, label, referenceImageUrls: refs });
-          existing[type] = imageUrl;
+          const result = await generateSpriteAsset({ type, label, referenceImageUrls: refs });
+          existing[type] = result.imageUrl;
           generatedSideResultsRef.current = { ...existing };
           pendingSideTypesRef.current = remaining.slice(index + 1);
-          advanceSpriteGenerationProgress(
-            label,
-            remaining[index + 1] ? remaining[index + 1][0].toUpperCase() + remaining[index + 1].slice(1) : null
-          );
+          advanceSpriteGenerationProgress(label, remaining[index + 1] ? remaining[index + 1][0].toUpperCase() + remaining[index + 1].slice(1) : null);
         }
         commitSideSprites(existing);
       }
@@ -1078,7 +1502,7 @@ export default function Home() {
       setCurrentStep(2);
     } catch (err) {
       if (isAbortLikeError(err) || spriteGenerationCancelledRef.current) {
-        const completed = Object.keys(generatedIsoResultsRef.current).length || Object.keys(generatedSideResultsRef.current).length;
+        const completed = partialGeneratedSpritesRef.current.length || Object.keys(generatedSideResultsRef.current).length;
         const total = spriteGenerationProgress?.total || completed;
         setCancelledGenerationSummary({ completed, total, remaining: Math.max(0, total - completed) });
       } else {
@@ -1127,7 +1551,15 @@ export default function Home() {
       const response = await fetch("/api/generate-sprite-sheet", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ characterImageUrl: characterSourceImageUrl, type: getSpriteType(type), imageModel, gptImageQuality, visualStyleId, customVisualStyle }),
+        body: JSON.stringify({
+          characterImageUrl: characterSourceImageUrl,
+          type: getSpriteType(type),
+          imageModel,
+          gptImageQuality,
+          referenceImageUrls: getSideScrollerReferenceUrls(type),
+          ...visualStyleRequest,
+          attackPromptModifier,
+        }),
       });
 
       const data = await response.json();
@@ -1173,13 +1605,14 @@ export default function Home() {
           referenceImageUrls: refUrls,
           imageModel,
           gptImageQuality,
-          visualStyleId,
-          customVisualStyle,
+          ...visualStyleRequest,
+          attackPromptModifier,
         }),
       });
 
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `Failed to regenerate ${dir}`);
+
       if (dir === "attack-down") setIsoAttackDownUrl(data.imageUrl);
       else if (dir === "attack-up") setIsoAttackUpUrl(data.imageUrl);
       else setIsoAttackSideUrl(data.imageUrl);
@@ -1190,7 +1623,120 @@ export default function Home() {
     }
   };
 
+  const regenerateIsoSprite = async (spriteId: string) => {
+    const sprite = isoSprites.find((candidate) => candidate.id === spriteId);
+    if (!characterSourceImageUrl || !sprite || !sprite.generated) return;
+
+    setError(null);
+    setRegeneratingSpriteSheet(spriteId);
+    try {
+      const response = await fetch("/api/generate-sprite-sheet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          characterImageUrl: characterSourceImageUrl,
+          type: sprite.apiType,
+          referenceImageUrls: getIsoReferenceUrls(sprite, isoSprites),
+          imageModel,
+          gptImageQuality,
+          ...visualStyleRequest,
+          customPrompt: undefined,
+          promptEnhancement: [promptEnhancement, regeneratePromptEnhancement].filter(Boolean).join("\n"),
+          attackPromptModifier,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `Failed to regenerate ${sprite.label}`);
+      const cachedUrl = await cacheImage(data.imageUrl, sprite.id, "generated");
+      setIsoSprites((prev) => prev.map((candidate) => {
+        if (candidate.id === sprite.id) {
+          return { ...candidate, url: data.imageUrl, cachedUrl, bgRemovedUrl: null, cachedBgUrl: null, frames: [] };
+        }
+        if (candidate.sourceId === sprite.id) {
+          return { ...candidate, url: data.imageUrl, cachedUrl, bgRemovedUrl: null, cachedBgUrl: null, frames: [] };
+        }
+        return candidate;
+      }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to regenerate ${sprite.label}`);
+    } finally {
+      setRegeneratingSpriteSheet(null);
+    }
+  };
+
   const removeBackground = async () => {
+    if (gameMode === "isometric") {
+      const generatedSprites = isoSprites.filter((sprite) => sprite.generated && sprite.url);
+      if (generatedSprites.length === 0) return;
+
+      setError(null);
+      setIsRemovingBg(true);
+
+      try {
+        const responses = await Promise.all(
+          generatedSprites.map((sprite) =>
+            fetch("/api/remove-background", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ imageUrl: sprite.url }),
+            })
+          )
+        );
+        const results = await Promise.all(responses.map((response) => response.json()));
+        for (let i = 0; i < responses.length; i++) {
+          if (!responses[i].ok) throw new Error(results[i].error || "Failed to remove background");
+        }
+        const cachedResults = await Promise.all(results.map((result, index) =>
+          cacheImage(result.imageUrl, generatedSprites[index].id, "background-removed")
+        ));
+        const nextSprites = isoSprites.map((sprite) => {
+          const idx = generatedSprites.findIndex((candidate) => candidate.id === sprite.id);
+          if (idx >= 0) {
+            const bgRemovedUrl = cachedResults[idx] || results[idx].imageUrl;
+            return {
+              ...sprite,
+              bgRemovedUrl,
+              cachedBgUrl: cachedResults[idx],
+              width: results[idx].width,
+              height: results[idx].height,
+            };
+          }
+          const source = generatedSprites.findIndex((candidate) => candidate.id === sprite.sourceId);
+          if (source >= 0) {
+            const bgRemovedUrl = cachedResults[source] || results[source].imageUrl;
+            return {
+              ...sprite,
+              bgRemovedUrl,
+              cachedBgUrl: cachedResults[source],
+              width: results[source].width,
+              height: results[source].height,
+            };
+          }
+          return sprite;
+        });
+        setIsoSprites(nextSprites);
+
+        const walkSouth = nextSprites.find((sprite) => sprite.id === "walk-S");
+        const walkNorth = nextSprites.find((sprite) => sprite.id === "walk-N");
+        const walkEast = nextSprites.find((sprite) => sprite.id === "walk-E");
+        setWalkBgRemovedUrl(walkSouth?.bgRemovedUrl || null);
+        setJumpBgRemovedUrl(walkNorth?.bgRemovedUrl || null);
+        setAttackBgRemovedUrl(walkEast?.bgRemovedUrl || null);
+        setIdleBgRemovedUrl(walkEast?.bgRemovedUrl || null);
+        if (walkSouth?.width && walkSouth?.height) setWalkSpriteSheetDimensions({ width: walkSouth.width, height: walkSouth.height });
+        if (walkNorth?.width && walkNorth?.height) setJumpSpriteSheetDimensions({ width: walkNorth.width, height: walkNorth.height });
+        if (walkEast?.width && walkEast?.height) setAttackSpriteSheetDimensions({ width: walkEast.width, height: walkEast.height });
+
+        setCompletedSteps((prev) => new Set([...Array.from(prev), 2]));
+        setCurrentStep(3);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to remove background");
+      } finally {
+        setIsRemovingBg(false);
+      }
+      return;
+    }
+
     if (!walkSpriteSheetUrl || !jumpSpriteSheetUrl || !attackSpriteSheetUrl || !idleSpriteSheetUrl) return;
 
     setError(null);
@@ -1199,11 +1745,6 @@ export default function Home() {
     try {
       // Build list of URLs to remove backgrounds from
       const bgRemovalUrls = [walkSpriteSheetUrl, jumpSpriteSheetUrl, attackSpriteSheetUrl, idleSpriteSheetUrl];
-
-      // In isometric mode, also remove bg from attack sheets
-      if (gameMode === "isometric" && isoAttackDownUrl && isoAttackUpUrl && isoAttackSideUrl && isoIdleUrl) {
-        bgRemovalUrls.push(isoAttackDownUrl, isoAttackUpUrl, isoAttackSideUrl, isoIdleUrl);
-      }
 
       const responses = await Promise.all(
         bgRemovalUrls.map((url) =>
@@ -1223,22 +1764,20 @@ export default function Home() {
       }
 
       // Set walk/jump/attack/idle bg removed URLs
-      setWalkBgRemovedUrl(results[0].imageUrl);
-      setJumpBgRemovedUrl(results[1].imageUrl);
-      setAttackBgRemovedUrl(results[2].imageUrl);
-      setIdleBgRemovedUrl(results[3].imageUrl);
+      const [walkCached, jumpCached, attackCached, idleCached] = await Promise.all([
+        cacheImage(results[0].imageUrl, "walk", "background-removed"),
+        cacheImage(results[1].imageUrl, "jump", "background-removed"),
+        cacheImage(results[2].imageUrl, "attack", "background-removed"),
+        cacheImage(results[3].imageUrl, "idle", "background-removed"),
+      ]);
+      setWalkBgRemovedUrl(walkCached || results[0].imageUrl);
+      setJumpBgRemovedUrl(jumpCached || results[1].imageUrl);
+      setAttackBgRemovedUrl(attackCached || results[2].imageUrl);
+      setIdleBgRemovedUrl(idleCached || results[3].imageUrl);
       setWalkSpriteSheetDimensions({ width: results[0].width, height: results[0].height });
       setJumpSpriteSheetDimensions({ width: results[1].width, height: results[1].height });
       setAttackSpriteSheetDimensions({ width: results[2].width, height: results[2].height });
       setIdleSpriteSheetDimensions({ width: results[3].width, height: results[3].height });
-
-      // Set isometric attack bg removed URLs
-      if (gameMode === "isometric" && results.length >= 8) {
-        setIsoAttackDownBgUrl(results[4].imageUrl);
-        setIsoAttackUpBgUrl(results[5].imageUrl);
-        setIsoAttackSideBgUrl(results[6].imageUrl);
-        setIsoIdleBgUrl(results[7].imageUrl);
-      }
 
       setCompletedSteps((prev) => new Set([...Array.from(prev), 2]));
       setCurrentStep(3);
@@ -1261,11 +1800,10 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           characterImageUrl: characterSourceImageUrl,
-          characterPrompt: characterPrompt || "pixel art game character",
+          characterPrompt: characterPrompt || "game character",
           imageModel,
           gptImageQuality,
-          visualStyleId,
-          customVisualStyle,
+          ...visualStyleRequest,
         }),
       });
 
@@ -1300,12 +1838,11 @@ export default function Home() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           characterImageUrl: characterSourceImageUrl,
-          characterPrompt: characterPrompt || "pixel art game character",
+          characterPrompt: characterPrompt || "game character",
           mode: "isometric",
           imageModel,
           gptImageQuality,
-          visualStyleId,
-          customVisualStyle,
+          ...visualStyleRequest,
         }),
       });
 
@@ -1342,8 +1879,7 @@ export default function Home() {
           existingLayers: customBackgroundLayers,
           imageModel,
           gptImageQuality,
-          visualStyleId,
-          customVisualStyle,
+          ...visualStyleRequest,
         }),
       });
 
@@ -1762,63 +2298,96 @@ export default function Home() {
   };
 
   // Export functions
-  const exportWalkSpriteSheet = () => {
-    if (!walkBgRemovedUrl) return;
+  const downloadImage = (href: string | null, filename: string) => {
+    if (!href) return;
     const link = document.createElement("a");
-    link.href = walkBgRemovedUrl;
-    link.download = "walk-sprite-sheet.png";
+    link.href = href;
+    link.download = filename;
     link.click();
+  };
+
+  const downloadBlob = (blob: Blob, filename: string) => {
+    const href = URL.createObjectURL(blob);
+    downloadImage(href, filename);
+    window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+  };
+
+  const exportWalkSpriteSheet = () => {
+    downloadImage(walkBgRemovedUrl, gameMode === "isometric" ? "walk-down-sprite-sheet.png" : "walk-sprite-sheet.png");
   };
 
   const exportJumpSpriteSheet = () => {
-    if (!jumpBgRemovedUrl) return;
-    const link = document.createElement("a");
-    link.href = jumpBgRemovedUrl;
-    link.download = "jump-sprite-sheet.png";
-    link.click();
+    downloadImage(jumpBgRemovedUrl, gameMode === "isometric" ? "walk-up-sprite-sheet.png" : "jump-sprite-sheet.png");
   };
 
   const exportAttackSpriteSheet = () => {
-    if (!attackBgRemovedUrl) return;
-    const link = document.createElement("a");
-    link.href = attackBgRemovedUrl;
-    link.download = "attack-sprite-sheet.png";
-    link.click();
+    downloadImage(attackBgRemovedUrl, gameMode === "isometric" ? "walk-side-sprite-sheet.png" : "attack-sprite-sheet.png");
   };
 
   const exportIdleSpriteSheet = () => {
-    if (!idleBgRemovedUrl) return;
-    const link = document.createElement("a");
-    link.href = idleBgRemovedUrl;
-    link.download = "idle-sprite-sheet.png";
-    link.click();
+    downloadImage(idleBgRemovedUrl, gameMode === "isometric" ? "walk-left-sprite-sheet.png" : "idle-sprite-sheet.png");
   };
 
-  const exportAllFrames = () => {
-    walkExtractedFrames.forEach((frame, index) => {
-      const link = document.createElement("a");
-      link.href = frame.dataUrl;
-      link.download = `walk-frame-${index + 1}.png`;
-      link.click();
-    });
-    jumpExtractedFrames.forEach((frame, index) => {
-      const link = document.createElement("a");
-      link.href = frame.dataUrl;
-      link.download = `jump-frame-${index + 1}.png`;
-      link.click();
-    });
-    attackExtractedFrames.forEach((frame, index) => {
-      const link = document.createElement("a");
-      link.href = frame.dataUrl;
-      link.download = `attack-frame-${index + 1}.png`;
-      link.click();
-    });
-    idleExtractedFrames.forEach((frame, index) => {
-      const link = document.createElement("a");
-      link.href = frame.dataUrl;
-      link.download = `idle-frame-${index + 1}.png`;
-      link.click();
-    });
+  const exportIsoAttackDownSpriteSheet = () => {
+    downloadImage(isoAttackDownBgUrl, "attack-down-sprite-sheet.png");
+  };
+
+  const exportIsoAttackUpSpriteSheet = () => {
+    downloadImage(isoAttackUpBgUrl, "attack-up-sprite-sheet.png");
+  };
+
+  const exportIsoAttackSideSpriteSheet = () => {
+    downloadImage(isoAttackSideBgUrl, "attack-side-sprite-sheet.png");
+  };
+
+  const exportIsoIdleSpriteSheet = () => {
+    downloadImage(isoIdleBgUrl, "idle-sprite-sheet.png");
+  };
+
+  const exportIsoSpriteSheet = async (sprite: IsoSprite) => {
+    const src = sprite.bgRemovedUrl || sprite.url;
+    if (!src) return;
+    if (!sprite.flipX) {
+      downloadImage(src, `${sprite.id.toLowerCase()}-sprite-sheet.png`);
+      return;
+    }
+    const mirrored = await flipDataUrlHorizontal(src);
+    downloadImage(mirrored, `${sprite.id.toLowerCase()}-sprite-sheet.png`);
+  };
+
+  const exportAllFrames = async () => {
+    const groups = gameMode === "isometric"
+      ? isoSprites.map((sprite) => [
+          `${sprite.action}/${sprite.direction.toLowerCase()}`,
+          sprite.frames,
+          Boolean(sprite.flipX),
+        ] as const)
+      : [
+          ["walk", walkExtractedFrames, false],
+          ["jump", jumpExtractedFrames, false],
+          ["attack", attackExtractedFrames, false],
+          ["idle", idleExtractedFrames, false],
+        ] as const;
+
+    const files: ZipFile[] = [];
+    for (const [prefix, frames, flipX] of groups) {
+      for (let index = 0; index < frames.length; index++) {
+        const frame = frames[index];
+        const frameNumber = String(index + 1).padStart(2, "0");
+        const filePrefix = prefix.split("/").pop() || prefix;
+        const dataUrl = flipX ? await flipDataUrlHorizontal(frame.dataUrl) : frame.dataUrl;
+        files.push({
+          name: `${prefix}/${filePrefix}-frame-${frameNumber}.png`,
+          data: dataUrlToBytes(dataUrl),
+        });
+      }
+    }
+
+    if (files.length === 0) return;
+    downloadBlob(
+      createZipBlob(files),
+      gameMode === "isometric" ? "isometric-sprite-frames.zip" : "sprite-frames.zip"
+    );
   };
 
   const proceedToFrameExtraction = () => {
@@ -1840,6 +2409,36 @@ export default function Home() {
         </div>
         <p>Create pixel art sprite sheets using fal.ai</p>
       </header>
+
+      <div style={{ marginBottom: "1rem", textAlign: "right" }}>
+        <button className="btn btn-secondary" onClick={() => setIsCachePanelOpen((open) => !open)}>
+          Cache ({cacheInfo?.files.length || 0})
+        </button>
+      </div>
+
+      {isCachePanelOpen && (
+        <div style={{ marginBottom: "1.5rem", padding: "1rem", background: "var(--bg-secondary)", border: "1px solid var(--border-color)", borderRadius: "8px" }}>
+          <label style={{ display: "block", fontSize: "0.8rem", color: "var(--text-tertiary)", marginBottom: "0.5rem", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+            Generated Image Cache
+          </label>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr auto auto auto", gap: "0.5rem", alignItems: "center" }}>
+            <input
+              className="text-input"
+              value={cacheDirInput}
+              onChange={(e) => setCacheDirInput(e.target.value)}
+              placeholder="Cache folder path"
+              style={{ margin: 0 }}
+            />
+            <button className="btn btn-secondary" onClick={updateCacheDir}>Save</button>
+            <button className="btn btn-secondary" onClick={openCacheDir}>Open</button>
+            <button className="btn btn-secondary" onClick={clearCacheDir}>Clear</button>
+          </div>
+          <p style={{ marginTop: "0.5rem", color: "var(--text-tertiary)", fontSize: "0.8rem" }}>
+            {cacheInfo?.dir || "generated-cache"} · {cacheInfo?.files.length || 0} files
+            {cacheStatus ? ` · ${cacheStatus}` : ""}
+          </p>
+        </div>
+      )}
 
       {/* Steps indicator */}
       <div className="steps-indicator">
@@ -1871,52 +2470,44 @@ export default function Home() {
           style={{
             position: "fixed",
             inset: 0,
-            background: "rgba(7, 10, 18, 0.8)",
+            zIndex: 1000,
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            zIndex: 2000,
             padding: "2rem",
+            background: "rgba(0, 0, 0, 0.78)",
           }}
         >
-          <div
-            onClick={(event) => event.stopPropagation()}
-            style={{
-              maxWidth: "min(90vw, 720px)",
-              width: "100%",
-              background: "rgba(10, 14, 26, 0.96)",
-              border: "1px solid rgba(255,255,255,0.12)",
-              borderRadius: "16px",
-              padding: "1.25rem",
-              boxShadow: "0 30px 80px rgba(0, 0, 0, 0.45)",
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setStylePreview(null);
             }}
+            style={{
+              position: "absolute",
+              top: "1rem",
+              right: "1rem",
+              width: "40px",
+              height: "40px",
+              borderRadius: "50%",
+              border: "1px solid var(--border-color)",
+              background: "var(--bg-secondary)",
+              color: "var(--text-primary)",
+              cursor: "pointer",
+              fontSize: "1.5rem",
+              lineHeight: 1,
+            }}
+            aria-label="Close style preview"
           >
-            <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "0.5rem" }}>
-              <button
-                onClick={() => setStylePreview(null)}
-                aria-label="Close style preview"
-                style={{
-                  border: "1px solid rgba(255,255,255,0.15)",
-                  background: "transparent",
-                  color: "#fff",
-                  borderRadius: "999px",
-                  width: "34px",
-                  height: "34px",
-                  cursor: "pointer",
-                  fontSize: "1.1rem",
-                }}
-              >
-                ×
-              </button>
-            </div>
+            x
+          </button>
+          <div onClick={(e) => e.stopPropagation()} style={{ maxWidth: "min(92vw, 760px)", maxHeight: "90vh" }}>
             <img
               src={stylePreview.src}
               alt={`${stylePreview.label} enlarged example`}
-              style={{ width: "100%", display: "block", borderRadius: "12px", background: "#111" }}
+              style={{ maxWidth: "100%", maxHeight: "82vh", objectFit: "contain", borderRadius: "8px", background: "#fff", display: "block" }}
             />
-            <div style={{ color: "#fff", fontWeight: 600, marginTop: "0.75rem", textAlign: "center" }}>
-              {stylePreview.label}
-            </div>
+            <div style={{ color: "#fff", fontWeight: 600, marginTop: "0.75rem", textAlign: "center" }}>{stylePreview.label}</div>
           </div>
         </div>
       )}
@@ -1927,14 +2518,15 @@ export default function Home() {
             position: "fixed",
             left: Math.max(16, floatingPreview.x + 24),
             top: Math.max(16, floatingPreview.y + 24),
-            width: "240px",
+            width: 440,
+            maxWidth: "min(440px, calc(100vw - 2rem))",
             pointerEvents: "none",
-            zIndex: 1900,
-            background: "rgba(8, 12, 22, 0.94)",
-            border: "1px solid rgba(255,255,255,0.12)",
-            borderRadius: "14px",
-            padding: "0.6rem",
-            boxShadow: "0 18px 36px rgba(0, 0, 0, 0.35)",
+            zIndex: 1200,
+            border: "1px solid rgba(255,255,255,0.14)",
+            borderRadius: "12px",
+            background: "rgba(10, 14, 22, 0.96)",
+            boxShadow: "0 18px 48px rgba(0,0,0,0.5)",
+            padding: "0.9rem",
           }}
         >
           <img
@@ -1942,18 +2534,18 @@ export default function Home() {
             alt={floatingPreview.label}
             style={{
               width: "100%",
-              display: "block",
+              maxHeight: "460px",
+              objectFit: "contain",
               borderRadius: "10px",
-              aspectRatio: "1 / 1",
-              objectFit: "cover",
-              background: "#111",
+              background: "#fff",
+              display: "block",
             }}
           />
-          <div style={{ color: "#fff", fontWeight: 600, fontSize: "0.82rem", marginTop: "0.5rem" }}>
+          <div style={{ marginTop: "0.75rem", color: "#fff", fontWeight: 700 }}>
             Preview of {floatingPreview.label}
           </div>
           {floatingPreview.caption && (
-            <div style={{ color: "rgba(255,255,255,0.72)", fontSize: "0.76rem", marginTop: "0.15rem" }}>
+            <div style={{ color: "rgba(255,255,255,0.72)", fontSize: "0.84rem", marginTop: "0.25rem", lineHeight: 1.45 }}>
               {floatingPreview.caption}
             </div>
           )}
@@ -2077,56 +2669,9 @@ export default function Home() {
             )}
           </div>
 
+          {/* Visual style selector */}
           <div style={{ marginBottom: "1.5rem" }}>
-            <button className="btn btn-secondary" onClick={() => setIsCachePanelOpen((open) => !open)}>
-              Cache ({cacheInfo?.files.length || 0})
-            </button>
-            {isCachePanelOpen && (
-              <div
-                style={{
-                  marginTop: "0.75rem",
-                  padding: "1rem",
-                  background: "var(--bg-secondary)",
-                  border: "1px solid var(--border-color)",
-                  borderRadius: "8px",
-                }}
-              >
-                <div style={{ fontSize: "0.85rem", color: "var(--text-secondary)", marginBottom: "0.75rem", fontWeight: 600 }}>
-                  Generated Image Cache
-                </div>
-                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.6rem" }}>
-                  <input
-                    className="text-input"
-                    value={cacheDirInput}
-                    onChange={(e) => setCacheDirInput(e.target.value)}
-                    placeholder="Cache folder path"
-                    style={{ flex: "1 1 360px", margin: 0 }}
-                  />
-                  <button className="btn btn-secondary" onClick={updateCacheDir}>Save</button>
-                  <button className="btn btn-secondary" onClick={openCacheDir}>Open</button>
-                  <button className="btn btn-secondary" onClick={clearCacheDir}>Clear</button>
-                </div>
-                <div style={{ color: "var(--text-tertiary)", fontSize: "0.8rem" }}>
-                  {cacheInfo?.dir || "generated-cache"} · {cacheInfo?.files.length || 0} files
-                  {cacheStatus ? ` · ${cacheStatus}` : ""}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div style={{ marginBottom: "1.5rem" }}>
-            <label
-              style={{
-                display: "block",
-                fontSize: "0.8rem",
-                color: "var(--text-tertiary)",
-                marginBottom: "0.5rem",
-                textTransform: "uppercase",
-                letterSpacing: "0.05em",
-              }}
-            >
-              Visual Style Candidates
-            </label>
+            <label style={{ display: "block", fontSize: "0.8rem", color: "var(--text-tertiary)", marginBottom: "0.5rem", textTransform: "uppercase", letterSpacing: "0.05em" }}>Visual Style Candidates</label>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: "0.5rem" }}>
               {VISUAL_STYLES.map((style) => {
                 const checked = selectedVisualStyleIds.includes(style.id);
@@ -2184,15 +2729,7 @@ export default function Home() {
               />
             )}
             <div style={{ marginTop: "1rem" }}>
-              <h3
-                style={{
-                  fontSize: "0.85rem",
-                  color: "var(--text-tertiary)",
-                  marginBottom: "0.75rem",
-                  textTransform: "uppercase",
-                  letterSpacing: "0.05em",
-                }}
-              >
+              <h3 style={{ fontSize: "0.85rem", color: "var(--text-tertiary)", marginBottom: "0.75rem", textTransform: "uppercase", letterSpacing: "0.05em" }}>
                 Style Examples
               </h3>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(9, minmax(0, 1fr))", gap: "0.5rem" }}>
@@ -2203,9 +2740,7 @@ export default function Home() {
                     <button
                       key={style.id}
                       onClick={() => setStylePreview({ label: style.label, src })}
-                      onMouseEnter={(event) =>
-                        showFloatingPreview(event, { label: style.label, src, caption: "Style example" })
-                      }
+                      onMouseEnter={(event) => showFloatingPreview(event, { label: style.label, src, caption: "Style example" })}
                       onMouseMove={moveFloatingPreview}
                       onMouseLeave={hideFloatingPreview}
                       style={{
@@ -2221,14 +2756,7 @@ export default function Home() {
                       <img
                         src={src}
                         alt={`${style.label} example`}
-                        style={{
-                          width: "100%",
-                          aspectRatio: "1 / 1",
-                          objectFit: "cover",
-                          borderRadius: "6px",
-                          display: "block",
-                          marginBottom: "0.35rem",
-                        }}
+                        style={{ width: "100%", aspectRatio: "1 / 1", objectFit: "cover", borderRadius: "6px", display: "block", marginBottom: "0.35rem" }}
                       />
                       <div style={{ fontSize: "0.68rem", fontWeight: 600, lineHeight: 1.25 }}>{style.label}</div>
                     </button>
@@ -2275,6 +2803,54 @@ export default function Home() {
               </button>
             </div>
           </div>
+
+          {gameMode === "isometric" && (
+            <div style={{ marginBottom: "1.5rem", padding: "1rem", background: "var(--bg-secondary)", border: "1px solid var(--border-color)", borderRadius: "8px" }}>
+              <label style={{ display: "block", fontSize: "0.8rem", color: "var(--text-tertiary)", marginBottom: "0.75rem", textTransform: "uppercase", letterSpacing: "0.05em" }}>
+                Isometric Sprite Bundle
+              </label>
+              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginBottom: "0.75rem" }}>
+                <button
+                  className={`btn ${isoMovementMode === "4-way" ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => setIsoMovementMode("4-way")}
+                >
+                  4-way Movement
+                </button>
+                <button
+                  className={`btn ${isoMovementMode === "8-way" ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => setIsoMovementMode("8-way")}
+                >
+                  8-way Movement
+                </button>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: "0.75rem", marginBottom: "1rem" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", color: "var(--text-secondary)", fontSize: "0.9rem" }}>
+                  <input type="checkbox" checked={isoIncludeJump} onChange={(e) => setIsoIncludeJump(e.target.checked)} />
+                  Include jump
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", color: "var(--text-secondary)", fontSize: "0.9rem" }}>
+                  <input type="checkbox" checked={isoIncludeAttack} onChange={(e) => setIsoIncludeAttack(e.target.checked)} />
+                  Include attack
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", color: "var(--text-secondary)", fontSize: "0.9rem" }}>
+                  <input type="checkbox" checked={isoIncludeIdle} onChange={(e) => setIsoIncludeIdle(e.target.checked)} />
+                  Include idle
+                </label>
+              </div>
+              <div className="input-group" style={{ marginBottom: "0.75rem" }}>
+                <label htmlFor="promptEnhancement">Prompt Enhancement</label>
+                <textarea
+                  id="promptEnhancement"
+                  className="text-input"
+                  rows={2}
+                  spellCheck={false}
+                  placeholder="Optional generation note, e.g. '8 leg spider movement; all legs coordinate naturally, not humanoid walking.'"
+                  value={promptEnhancement}
+                  onChange={(e) => setPromptEnhancement(e.target.value)}
+                />
+              </div>
+            </div>
+          )}
 
           {/* Input mode tabs */}
           <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1rem" }}>
@@ -2424,17 +3000,30 @@ export default function Home() {
               <div className="input-group" style={{ marginTop: "1rem" }}>
                 <label htmlFor="promptOptional">Additional Instructions (optional)</label>
                 <textarea
-                id="promptOptional"
-                className="text-input"
-                rows={2}
-                spellCheck={false}
-                placeholder="Any additional instructions for the style conversion..."
-                value={characterPrompt}
-                onChange={(e) => setCharacterPrompt(e.target.value)}
-              />
+                  id="promptOptional"
+                  className="text-input"
+                  rows={2}
+                  spellCheck={false}
+                  placeholder="Any additional instructions for the style conversion..."
+                  value={characterPrompt}
+                  onChange={(e) => setCharacterPrompt(e.target.value)}
+                />
               </div>
             </>
           )}
+
+          <div className="input-group" style={{ marginTop: "1rem" }}>
+            <label htmlFor="attackPromptModifier">Attack Prompt Modifier (optional)</label>
+            <input
+              id="attackPromptModifier"
+              className="text-input"
+              type="text"
+              spellCheck={false}
+              placeholder="e.g. web shot, goo spit, poison burst, ice slash"
+              value={attackPromptModifier}
+              onChange={(e) => setAttackPromptModifier(e.target.value)}
+            />
+          </div>
 
           <div className="button-group">
             <button
@@ -2449,24 +3038,12 @@ export default function Home() {
               {isGeneratingCharacter
                 ? "Generating..."
                 : characterInputMode === "image"
-                ? selectedVisualStyleIds.length > 1
-                  ? "Convert to Selected Styles"
-                  : "Convert to Chosen Style"
-                : selectedVisualStyleIds.length > 1
-                ? "Generate Style Candidates"
-                : "Generate Character"}
+                ? selectedVisualStyleIds.length > 1 ? "Convert to Selected Styles" : "Convert to Chosen Style"
+                : selectedVisualStyleIds.length > 1 ? "Generate Style Candidates" : "Generate Character"}
             </button>
           </div>
 
-          <div
-            style={{
-              marginTop: "0.85rem",
-              border: "1px solid var(--border-color)",
-              borderRadius: "10px",
-              background: "var(--bg-secondary)",
-              overflow: "hidden",
-            }}
-          >
+          <div style={{ marginTop: "0.85rem", border: "1px solid var(--border-color)", borderRadius: "10px", background: "var(--bg-secondary)", overflow: "hidden" }}>
             <div style={{ padding: "0.75rem 0.9rem", color: "var(--text-secondary)", fontSize: "0.83rem", fontWeight: 600 }}>
               Character generation estimate
             </div>
@@ -2481,26 +3058,14 @@ export default function Home() {
               </thead>
               <tbody>
                 <tr style={{ color: "var(--text-secondary)", borderTop: "1px solid rgba(255,255,255,0.06)" }}>
-                  <td style={{ padding: "0.6rem 0.9rem" }}>
-                    Style candidates ({selectedVisualStyles.map((style) => style.label).join(", ")})
-                  </td>
+                  <td style={{ padding: "0.6rem 0.9rem" }}>Style candidates ({selectedVisualStyles.map((style) => style.label).join(", ")})</td>
                   <td style={{ padding: "0.6rem 0.9rem" }}>{characterCandidateCount}</td>
                   <td style={{ padding: "0.6rem 0.9rem" }}>{perImageEstimate ? formatCost(perImageEstimate) : "?"}</td>
-                  <td style={{ padding: "0.6rem 0.9rem" }}>
-                    {perImageEstimate ? formatCost(characterCandidateCost) : "pricing unavailable"}
-                  </td>
+                  <td style={{ padding: "0.6rem 0.9rem" }}>{perImageEstimate ? formatCost(characterCandidateCost) : "pricing unavailable"}</td>
                 </tr>
               </tbody>
             </table>
-            <div
-              style={{
-                padding: "0.8rem 0.9rem",
-                borderTop: "1px solid rgba(255,255,255,0.06)",
-                color: "#ff6b6b",
-                fontSize: "0.9rem",
-                fontWeight: 700,
-              }}
-            >
+            <div style={{ padding: "0.8rem 0.9rem", borderTop: "1px solid rgba(255,255,255,0.06)", color: "#ff6b6b", fontSize: "0.9rem", fontWeight: 700 }}>
               Total Cost Estimate for this generation: {perImageEstimate ? formatCost(characterCandidateCost) : "pricing unavailable"}
             </div>
             <div style={{ color: "#ff9a9a", fontSize: "0.78rem", padding: "0 0.9rem 0.8rem" }}>
@@ -2556,14 +3121,7 @@ export default function Home() {
                         <img
                           src={candidate.imageUrl}
                           alt={`${candidate.styleLabel} character candidate`}
-                          style={{
-                            width: "100%",
-                            aspectRatio: "1 / 1",
-                            objectFit: "contain",
-                            borderRadius: "6px",
-                            background: "#fff",
-                            marginBottom: "0.65rem",
-                          }}
+                          style={{ width: "100%", aspectRatio: "1 / 1", objectFit: "contain", borderRadius: "6px", background: "#fff", marginBottom: "0.65rem" }}
                         />
                       </button>
                       <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>{candidate.styleLabel}</div>
@@ -2606,7 +3164,7 @@ export default function Home() {
                   onClick={generateCharacter}
                   disabled={isGeneratingCharacter}
                 >
-                  {selectedVisualStyleIds.length > 1 ? "Regenerate Candidates" : "Regenerate"}
+                  Regenerate
                 </button>
                 <button
                   className="btn btn-success"
@@ -2617,41 +3175,70 @@ export default function Home() {
                 </button>
               </div>
 
-              {spriteGenerationProgress && (
+              <div style={{ marginTop: "0.85rem", border: "1px solid var(--border-color)", borderRadius: "10px", background: "var(--bg-secondary)", overflow: "hidden" }}>
+                <div style={{ padding: "0.75rem 0.9rem", color: "var(--text-secondary)", fontSize: "0.83rem", fontWeight: 600 }}>
+                  Sprite generation estimate for selected style: {priceLabel}
+                </div>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.84rem" }}>
+                  <thead>
+                    <tr style={{ color: "var(--text-tertiary)", textAlign: "left" }}>
+                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Sheet Type</th>
+                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Quantity</th>
+                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Cost Each</th>
+                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {spriteCostLines.map((line) => (
+                      <tr key={line.label} style={{ color: "var(--text-secondary)", borderTop: "1px solid rgba(255,255,255,0.06)" }}>
+                        <td style={{ padding: "0.6rem 0.9rem" }}>{line.label}</td>
+                        <td style={{ padding: "0.6rem 0.9rem" }}>{line.count}</td>
+                        <td style={{ padding: "0.6rem 0.9rem" }}>{perImageEstimate ? formatCost(perImageEstimate) : "?"}</td>
+                        <td style={{ padding: "0.6rem 0.9rem" }}>{perImageEstimate ? formatCost(line.count * perImageEstimate) : "pricing unavailable"}</td>
+                      </tr>
+                    ))}
+                    <tr style={{ color: "var(--text-secondary)", borderTop: "1px solid rgba(255,255,255,0.06)" }}>
+                      <td style={{ padding: "0.6rem 0.9rem" }}>Generated image count</td>
+                      <td style={{ padding: "0.6rem 0.9rem" }}>{spriteGenerationCount}</td>
+                      <td style={{ padding: "0.6rem 0.9rem" }}>-</td>
+                      <td style={{ padding: "0.6rem 0.9rem" }}>-</td>
+                    </tr>
+                  </tbody>
+                </table>
+                {gameMode === "isometric" && (
+                  <div style={{ padding: "0.75rem 0.9rem", borderTop: "1px solid rgba(255,255,255,0.06)", color: "var(--text-tertiary)", fontSize: "0.8rem", lineHeight: 1.55 }}>
+                    {isoMovementMode === "8-way"
+                      ? "8-way generation creates South, North, East, South-East, and North-East sheets directly. West mirrors East, South-West mirrors South-East, and North-West mirrors North-East, so those 3 mirrored directions do not add image cost."
+                      : "4-way generation creates South, North, and East sheets directly. West mirrors East, so that mirrored direction does not add image cost."}
+                  </div>
+                )}
+                <div style={{ padding: "0.8rem 0.9rem", borderTop: "1px solid rgba(255,255,255,0.06)", color: "#ff6b6b", fontSize: "0.9rem", fontWeight: 700 }}>
+                  Total Cost Estimate for this generation: {perImageEstimate ? formatCost(spriteGenerationCost) : "pricing unavailable"}
+                </div>
+              </div>
+
+              {isGeneratingSpriteSheet && spriteGenerationProgress && (
                 <div
                   style={{
                     marginTop: "1rem",
                     padding: "1rem",
-                    borderRadius: "12px",
-                    border: "1px solid rgba(255,255,255,0.08)",
-                    background: "rgba(255,255,255,0.03)",
+                    border: "1px solid var(--border-color)",
+                    borderRadius: "10px",
+                    background: "var(--bg-secondary)",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: "0.85rem", marginBottom: "0.85rem", flexWrap: "wrap" }}>
-                    <div
-                      style={{
-                        width: "64px",
-                        height: "64px",
-                        borderRadius: "16px",
-                        overflow: "hidden",
-                        border: "1px solid rgba(255,255,255,0.08)",
-                        background: "rgba(255,255,255,0.04)",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <img
-                        src={characterImageUrl}
-                        alt="Current character"
-                        style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
-                      />
-                    </div>
-                    <div style={{ flex: "1 1 260px" }}>
-                      <div style={{ color: "var(--text-tertiary)", fontSize: "0.78rem", marginBottom: "0.25rem" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "1rem", marginBottom: "0.8rem" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                    <FalSpinner />
+                    <div>
+                      <div style={{ color: "var(--text-primary)", fontWeight: 700 }}>
                         Generating sprite sheets
                       </div>
-                      <div style={{ color: "var(--text-primary)", fontSize: "0.98rem", fontWeight: 700 }}>
-                        {spriteGenerationProgress.completed}/{spriteGenerationProgress.total} complete
+                      <div style={{ color: "var(--text-tertiary)", fontSize: "0.84rem" }}>
+                        {spriteGenerationProgress.completed} of {spriteGenerationProgress.total} complete
+                        {spriteGenerationProgress.currentLabel ? `, now generating ${spriteGenerationProgress.currentLabel}` : ""}
                       </div>
+                    </div>
                     </div>
                     {spriteGenerationProgress.currentLabel && (
                       <div
@@ -2717,12 +3304,24 @@ export default function Home() {
                     {spriteGenerationProgress.completedLabels.map((label) => (
                       <span
                         key={label}
+                        onMouseEnter={(event) => {
+                          const isoSprite = partialGeneratedSpritesRef.current.find((candidate) => candidate.label === label)
+                            || isoSprites.find((candidate) => candidate.label === label);
+                          const sideKey = label.toLowerCase() as "walk" | "jump" | "attack" | "idle";
+                          const src = isoSprite?.cachedUrl || isoSprite?.url || generatedSideResultsRef.current[sideKey];
+                          if (src) {
+                            showFloatingPreview(event, { label, src, caption: "Completed sheet preview" });
+                          }
+                        }}
+                        onMouseMove={moveFloatingPreview}
+                        onMouseLeave={hideFloatingPreview}
                         style={{
                           padding: "0.25rem 0.55rem",
                           borderRadius: "999px",
                           background: "rgba(76, 211, 138, 0.15)",
                           color: "#7ff0b0",
                           fontSize: "0.78rem",
+                          cursor: "default",
                         }}
                       >
                         {label}
@@ -2731,17 +3330,8 @@ export default function Home() {
                   </div>
                 </div>
               )}
-
               {cancelledGenerationSummary && (
-                <div
-                  style={{
-                    marginTop: "1rem",
-                    padding: "1rem",
-                    borderRadius: "10px",
-                    border: "1px solid rgba(255,107,107,0.2)",
-                    background: "rgba(255,107,107,0.06)",
-                  }}
-                >
+                <div style={{ marginTop: "1rem", padding: "1rem", borderRadius: "10px", border: "1px solid rgba(255,107,107,0.2)", background: "rgba(255,107,107,0.06)" }}>
                   <div style={{ color: "#ff9b9b", fontWeight: 700, marginBottom: "0.35rem" }}>
                     Generation cancelled
                   </div>
@@ -2763,67 +3353,6 @@ export default function Home() {
                   </div>
                 </div>
               )}
-
-              <div
-                style={{
-                  marginTop: "0.85rem",
-                  border: "1px solid var(--border-color)",
-                  borderRadius: "10px",
-                  background: "var(--bg-secondary)",
-                  overflow: "hidden",
-                }}
-              >
-                <div style={{ padding: "0.75rem 0.9rem", color: "var(--text-secondary)", fontSize: "0.83rem", fontWeight: 600 }}>
-                  Sprite generation estimate for selected style: {priceLabel}
-                </div>
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.84rem" }}>
-                  <thead>
-                    <tr style={{ color: "var(--text-tertiary)", textAlign: "left" }}>
-                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Sheet Type</th>
-                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Quantity</th>
-                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Cost Each</th>
-                      <th style={{ padding: "0.55rem 0.9rem", fontWeight: 500 }}>Total</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr style={{ color: "var(--text-secondary)", borderTop: "1px solid rgba(255,255,255,0.06)" }}>
-                      <td style={{ padding: "0.6rem 0.9rem" }}>{gameMode === "isometric" ? "Isometric sheets" : "Walk, jump, attack, idle"}</td>
-                      <td style={{ padding: "0.6rem 0.9rem" }}>{spriteGenerationCount}</td>
-                      <td style={{ padding: "0.6rem 0.9rem" }}>{perImageEstimate ? formatCost(perImageEstimate) : "?"}</td>
-                      <td style={{ padding: "0.6rem 0.9rem" }}>
-                        {perImageEstimate ? formatCost(spriteGenerationCost) : "pricing unavailable"}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-                <div
-                  style={{
-                    padding: "0.8rem 0.9rem",
-                    borderTop: "1px solid rgba(255,255,255,0.06)",
-                    color: "#ff6b6b",
-                    fontSize: "0.9rem",
-                    fontWeight: 700,
-                  }}
-                >
-                  Total Cost Estimate for this generation: {perImageEstimate ? formatCost(spriteGenerationCost) : "pricing unavailable"}
-                </div>
-                <div style={{ color: "#ff9a9a", fontSize: "0.78rem", padding: "0 0.9rem 0.8rem" }}>
-                  Estimate only. Actual fal.ai pricing can change and may vary by output size or endpoint.
-                </div>
-              </div>
-
-              {isGeneratingSpriteSheet && (
-                <div className="loading">
-                  <FalSpinner />
-                  <span className="loading-text">
-                    {spriteGenerationProgress?.currentLabel
-                      ? `Generating ${spriteGenerationProgress.currentLabel}...`
-                      : gameMode === "isometric"
-                      ? "Creating walk & attack sprite sheets (this takes a moment)..."
-                      : "Creating sprite sheets..."}
-                  </span>
-                </div>
-              )}
             </>
           )}
         </div>
@@ -2839,12 +3368,66 @@ export default function Home() {
 
           <p className="description-text">
             {gameMode === "isometric"
-              ? "Directional walk & attack sprite sheets have been generated. If poses don't look right, try regenerating."
+              ? "Selected isometric sprite sheets have been generated. If poses don't look right, add a regeneration note and retry a sheet."
               : "Walk, jump, and attack sprite sheets have been generated. If poses don\u0027t look right, try regenerating."}
           </p>
 
           {gameMode === "isometric" ? (
             <>
+              <div className="input-group">
+                <label htmlFor="regenPromptEnhancement">Regeneration Note</label>
+                <textarea
+                  id="regenPromptEnhancement"
+                  className="text-input"
+                  rows={2}
+                  spellCheck={false}
+                  placeholder="Optional note used only when clicking Regen on a sheet..."
+                  value={regeneratePromptEnhancement}
+                  onChange={(e) => setRegeneratePromptEnhancement(e.target.value)}
+                />
+              </div>
+              <h4 style={{ marginBottom: "0.5rem", color: "var(--text-secondary)", fontSize: "0.8rem", textTransform: "uppercase", letterSpacing: "0.05em" }}>Selected Isometric Sprites</h4>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: "1rem", marginBottom: "1.25rem" }}>
+                {isoSprites.map((sprite) => (
+                  <div key={sprite.id}>
+                    <h4 style={{ marginBottom: "0.5rem", color: "var(--text-secondary)", fontSize: "0.85rem" }}>
+                      {sprite.label}{sprite.flipX ? " (flipped)" : ""}
+                    </h4>
+                    {sprite.url && (
+                      <div
+                        className="image-preview"
+                        style={{ margin: 0, opacity: regeneratingSpriteSheet === sprite.id ? 0.5 : 1 }}
+                        onMouseEnter={(event) => {
+                          const previewSrc = sprite.cachedBgUrl || sprite.bgRemovedUrl || sprite.cachedUrl || sprite.url;
+                          if (previewSrc) {
+                            showFloatingPreview(event, {
+                              label: `${sprite.label}${sprite.flipX ? " (flipped)" : ""}`,
+                              src: previewSrc,
+                              caption: "Sheet preview",
+                            });
+                          }
+                        }}
+                        onMouseMove={moveFloatingPreview}
+                        onMouseLeave={hideFloatingPreview}
+                      >
+                        <img src={sprite.url} alt={`${sprite.label} sprite sheet`} style={sprite.flipX ? { transform: "scaleX(-1)" } : undefined} />
+                      </div>
+                    )}
+                    <button
+                      className="btn btn-secondary"
+                      onClick={() => regenerateIsoSprite(sprite.id)}
+                      disabled={!sprite.generated || isGeneratingSpriteSheet || regeneratingSpriteSheet !== null || isRemovingBg}
+                      style={{ fontSize: "0.75rem", padding: "0.25rem 0.5rem", marginTop: "0.5rem", width: "100%" }}
+                    >
+                      {sprite.generated ? (regeneratingSpriteSheet === sprite.id ? "Regenerating..." : "Regen") : "Auto-flipped"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+              <p style={{ fontSize: "0.8rem", color: "var(--text-tertiary)", fontStyle: "italic", marginBottom: "1.25rem" }}>
+                West, north-west, and south-west variants are flipped from their right-facing source sheets.
+              </p>
+              <div style={{ display: "none" }}>
               {/* Walk sheets */}
               <h4 style={{ marginBottom: "0.5rem", color: "var(--text-secondary)", fontSize: "0.8rem", textTransform: "uppercase", letterSpacing: "0.05em" }}>Walk Sprites</h4>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "1rem", marginBottom: "0.5rem" }}>
@@ -2887,21 +3470,10 @@ export default function Home() {
                   <button
                     className="btn btn-secondary"
                     onClick={async () => {
-                      if (!characterSourceImageUrl) return;
+                      if (!characterImageUrl) return;
                       setRegeneratingSpriteSheet("idle-iso");
                       try {
-                        const res = await fetch("/api/generate-sprite-sheet", {
-                          method: "POST",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({
-                            characterImageUrl: characterSourceImageUrl,
-                            type: "idle-iso",
-                            imageModel,
-                            gptImageQuality,
-                            visualStyleId,
-                            customVisualStyle,
-                          }),
-                        });
+                        const res = await fetch("/api/generate-sprite-sheet", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ characterImageUrl, type: "idle-iso", imageModel, gptImageQuality, ...visualStyleRequest }) });
                         const data = await res.json();
                         if (!res.ok) throw new Error(data.error);
                         setIsoIdleUrl(data.imageUrl);
@@ -2945,6 +3517,7 @@ export default function Home() {
               <p style={{ fontSize: "0.8rem", color: "var(--text-tertiary)", fontStyle: "italic", marginBottom: "1rem" }}>
                 Attack Left is auto-flipped from Attack Side.
               </p>
+              </div>
             </>
           ) : (
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "1rem", marginBottom: "1rem" }}>
@@ -2978,7 +3551,11 @@ export default function Home() {
             <div className="loading">
               <FalSpinner />
               <span className="loading-text">
-                {isGeneratingSpriteSheet ? "Regenerating all sprite sheets..." : `Regenerating ${regeneratingSpriteSheet} sprite sheet...`}
+                {isGeneratingSpriteSheet && spriteGenerationProgress?.currentLabel
+                  ? `Regenerating sprite sheets: ${spriteGenerationProgress.completed}/${spriteGenerationProgress.total} complete, now on ${spriteGenerationProgress.currentLabel}`
+                  : isGeneratingSpriteSheet
+                  ? "Regenerating all sprite sheets..."
+                  : `Regenerating ${regeneratingSpriteSheet} sprite sheet...`}
               </span>
             </div>
           )}
@@ -2997,7 +3574,13 @@ export default function Home() {
             <button
               className="btn btn-success"
               onClick={removeBackground}
-              disabled={isRemovingBg || isGeneratingSpriteSheet || !walkSpriteSheetUrl || !jumpSpriteSheetUrl || !attackSpriteSheetUrl || (gameMode === "isometric" && (!isoAttackDownUrl || !isoAttackUpUrl || !isoAttackSideUrl || !isoIdleUrl))}
+              disabled={
+                isRemovingBg ||
+                isGeneratingSpriteSheet ||
+                (gameMode === "isometric"
+                  ? isoSprites.filter((sprite) => sprite.generated && sprite.url).length === 0
+                  : !walkSpriteSheetUrl || !jumpSpriteSheetUrl || !attackSpriteSheetUrl)
+              }
             >
               {isRemovingBg ? "Removing Backgrounds..." : "Remove Backgrounds →"}
             </button>
@@ -3024,7 +3607,24 @@ export default function Home() {
             Backgrounds have been removed. Now let&apos;s extract the individual frames.
           </p>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "1rem", marginBottom: "1rem" }}>
+          {gameMode === "isometric" && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: "1rem", marginBottom: "1rem" }}>
+              {isoSprites.map((sprite) => (
+                <div key={sprite.id}>
+                  <h4 style={{ marginBottom: "0.5rem", color: "var(--text-secondary)", fontSize: "0.85rem" }}>
+                    {sprite.label}{sprite.flipX ? " (flipped)" : ""}
+                  </h4>
+                  {sprite.bgRemovedUrl && (
+                    <div className="image-preview" style={{ margin: 0 }}>
+                      <img src={sprite.bgRemovedUrl} alt={`${sprite.label} with background removed`} style={sprite.flipX ? { transform: "scaleX(-1)" } : undefined} />
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: gameMode === "isometric" ? "none" : "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "1rem", marginBottom: "1rem" }}>
             {(["walk", "jump", "attack", ...(gameMode === "isometric" ? [] : ["idle"])] as ("walk" | "jump" | "attack" | "idle")[]).map((slot) => {
               const url = slot === "walk" ? walkBgRemovedUrl : slot === "jump" ? jumpBgRemovedUrl : slot === "attack" ? attackBgRemovedUrl : idleBgRemovedUrl;
               return (
@@ -3078,8 +3678,41 @@ export default function Home() {
             Drag the dividers to adjust frame boundaries. Purple = columns, pink = rows.
           </p>
 
+          {gameMode === "isometric" && (
+            <>
+              <p className="description-text">
+                Isometric sheets use the standard 2x2 frame grid and are extracted automatically.
+              </p>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: "1rem", marginBottom: "1rem" }}>
+                {isoSprites.map((sprite) => (
+                  <div key={sprite.id}>
+                    <h4 style={{ marginBottom: "0.5rem", color: "var(--text-secondary)", fontSize: "0.85rem" }}>
+                      {sprite.label}{sprite.flipX ? " (flipped)" : ""}
+                    </h4>
+                    <div className="frames-preview" style={{ margin: 0, justifyContent: "flex-start" }}>
+                      {sprite.frames.map((frame, index) => (
+                        <div key={index} className="frame-thumb">
+                          <img src={frame.dataUrl} alt={`${sprite.label} frame ${index + 1}`} style={sprite.flipX ? { transform: "scaleX(-1)" } : undefined} />
+                          <span className="frame-label">{index + 1}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="button-group">
+                <button className="btn btn-secondary" onClick={() => setCurrentStep(3)}>
+                  ← Back
+                </button>
+                <button className="btn btn-success" onClick={proceedToSandbox}>
+                  Try in Sandbox →
+                </button>
+              </div>
+            </>
+          )}
+
           {/* Tab buttons */}
-          <div style={{ display: "flex", gap: "0.5rem", marginBottom: "1rem" }}>
+          <div style={{ display: gameMode === "isometric" ? "none" : "flex", gap: "0.5rem", marginBottom: "1rem" }}>
             {(["walk", "jump", "attack", ...(gameMode === "isometric" ? [] : ["idle"])] as ("walk" | "jump" | "attack" | "idle")[]).map((slot) => (
               <button
                 key={slot}
@@ -3092,7 +3725,7 @@ export default function Home() {
           </div>
 
           {/* Walk frame extraction */}
-          {activeSheet === "walk" && (
+          {gameMode !== "isometric" && activeSheet === "walk" && (
             <>
               <div className="frame-controls">
                 <label htmlFor="walkGridCols">Columns:</label>
@@ -3168,7 +3801,7 @@ export default function Home() {
           )}
 
           {/* Jump frame extraction */}
-          {activeSheet === "jump" && (
+          {gameMode !== "isometric" && activeSheet === "jump" && (
             <>
               <div className="frame-controls">
                 <label htmlFor="jumpGridCols">Columns:</label>
@@ -3244,7 +3877,7 @@ export default function Home() {
           )}
 
           {/* Attack frame extraction */}
-          {activeSheet === "attack" && (
+          {gameMode !== "isometric" && activeSheet === "attack" && (
             <>
               <div className="frame-controls">
                 <label htmlFor="attackGridCols">Columns:</label>
@@ -3320,7 +3953,7 @@ export default function Home() {
           )}
 
           {/* Idle frame extraction */}
-          {activeSheet === "idle" && (
+          {gameMode !== "isometric" && activeSheet === "idle" && (
             <>
               <div className="frame-controls">
                 <label htmlFor="idleGridCols">Columns:</label>
@@ -3502,6 +4135,11 @@ export default function Home() {
           <div className="export-section">
             <h3 style={{ marginBottom: "0.75rem" }}>Export</h3>
             <div className="export-options">
+              {gameMode === "isometric" && isoSprites.map((sprite) => (
+                <button key={sprite.id} className="btn btn-primary" onClick={() => exportIsoSpriteSheet(sprite)} disabled={!sprite.url && !sprite.bgRemovedUrl}>
+                  {sprite.label} Sheet
+                </button>
+              ))}
               <button className="btn btn-primary" onClick={exportWalkSpriteSheet}>
                 {getSheetLabel("walk")} Sheet
               </button>
@@ -3704,6 +4342,17 @@ export default function Home() {
             }>
               {gameMode === "isometric" ? (
                 <IsometricSandbox
+                  sprites={isoSprites
+                    .filter((sprite) => sprite.frames.length > 0)
+                    .map((sprite) => ({
+                      id: sprite.id,
+                      action: sprite.action,
+                      direction: sprite.direction,
+                      sourceDirection: sprite.sourceId ? isoSprites.find((candidate) => candidate.id === sprite.sourceId)?.direction : undefined,
+                      flipX: sprite.flipX,
+                      frames: sprite.frames,
+                    }))}
+                  movementMode={isoMovementMode}
                   walkDownFrames={walkExtractedFrames}
                   walkUpFrames={jumpExtractedFrames}
                   walkLeftFrames={attackExtractedFrames}
@@ -3735,7 +4384,7 @@ export default function Home() {
           <div className="keyboard-hint" style={{ marginTop: "1rem" }}>
             {gameMode === "isometric" ? (
               <>
-                <kbd>W</kbd>/<kbd>↑</kbd> up | <kbd>S</kbd>/<kbd>↓</kbd> down | <kbd>A</kbd>/<kbd>←</kbd> left | <kbd>D</kbd>/<kbd>→</kbd> right | <kbd>J</kbd> attack
+                <kbd>WASD</kbd>/<kbd>arrows</kbd> move{isoMovementMode === "8-way" ? " in 8 directions" : ""} | <kbd>Space</kbd>/<kbd>K</kbd> jump | <kbd>J</kbd> attack
               </>
             ) : (
               <>
@@ -3980,6 +4629,52 @@ export default function Home() {
             </div>
           </div>
 
+          <div className="export-section" style={{ marginTop: "1.5rem" }}>
+            <h3 style={{ marginBottom: "0.75rem" }}>Export</h3>
+            <div className="export-options">
+              {gameMode === "isometric" && isoSprites.map((sprite) => (
+                <button key={sprite.id} className="btn btn-primary" onClick={() => exportIsoSpriteSheet(sprite)} disabled={!sprite.url && !sprite.bgRemovedUrl}>
+                  {sprite.label} Sheet
+                </button>
+              ))}
+              <button className="btn btn-primary" onClick={exportWalkSpriteSheet}>
+                {getSheetLabel("walk")} Sheet
+              </button>
+              <button className="btn btn-primary" onClick={exportJumpSpriteSheet}>
+                {getSheetLabel("jump")} Sheet
+              </button>
+              <button className="btn btn-primary" onClick={exportAttackSpriteSheet}>
+                {getSheetLabel("attack")} Sheet
+              </button>
+              {gameMode === "isometric" ? (
+                <>
+                  <button className="btn btn-primary" onClick={exportIdleSpriteSheet}>
+                    {getSheetLabel("idle")} Sheet
+                  </button>
+                  <button className="btn btn-primary" onClick={exportIsoAttackDownSpriteSheet}>
+                    Attack Down Sheet
+                  </button>
+                  <button className="btn btn-primary" onClick={exportIsoAttackUpSpriteSheet}>
+                    Attack Up Sheet
+                  </button>
+                  <button className="btn btn-primary" onClick={exportIsoAttackSideSpriteSheet}>
+                    Attack Side Sheet
+                  </button>
+                  <button className="btn btn-primary" onClick={exportIsoIdleSpriteSheet}>
+                    Idle Sheet
+                  </button>
+                </>
+              ) : (
+                <button className="btn btn-primary" onClick={exportIdleSpriteSheet}>
+                  {getSheetLabel("idle")} Sheet
+                </button>
+              )}
+              <button className="btn btn-secondary" onClick={exportAllFrames}>
+                All Frames
+              </button>
+            </div>
+          </div>
+
           <div className="button-group" style={{ marginTop: "1.5rem" }}>
             <button className="btn btn-secondary" onClick={() => setCurrentStep(4)}>
               ← Back to Frame Extraction
@@ -4006,11 +4701,17 @@ export default function Home() {
               setInputImageUrl("");
               setCharacterInputMode("text");
               setGameMode("side-scroller");
-              setGenerationSessionId(`session-${Date.now()}`);
               setVisualStyleId("pixel-32");
               setSelectedVisualStyleIds(["pixel-32"]);
               setCustomVisualStyle("");
               setCharacterCandidates([]);
+              setIsoMovementMode("4-way");
+              setIsoIncludeJump(false);
+              setIsoIncludeAttack(false);
+              setIsoIncludeIdle(false);
+              setPromptEnhancement("");
+              setRegeneratePromptEnhancement("");
+              setIsoSprites([]);
               setBackgroundMode("default");
               setCustomBackgroundLayers({ layer1Url: null, layer2Url: null, layer3Url: null });
               setIsometricMapUrl(null);
