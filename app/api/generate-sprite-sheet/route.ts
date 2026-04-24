@@ -1,6 +1,6 @@
 import { fal } from "@fal-ai/client";
 import { NextRequest, NextResponse } from "next/server";
-import { generateImage, ImageModel, AspectRatio, GptImageQuality } from "../../lib/generate-image";
+import { generateImage, GenerationSize, ImageModel, AspectRatio, GptImageQuality } from "../../lib/generate-image";
 import { getVisualStylePrompt } from "../../lib/visual-styles";
 
 // Configure fal client with API key from environment
@@ -357,6 +357,50 @@ const ASPECT_RATIOS: Record<SpriteType, AspectRatio> = {
   "idle-iso": "1:1",
 };
 
+const VALID_GENERATION_SIZES = ["512", "768", "1024", "standard", "large"] as const;
+
+function parseGenerationSize(value: unknown): GenerationSize | undefined {
+  if (typeof value !== "string") return undefined;
+  return VALID_GENERATION_SIZES.includes(value as GenerationSize) ? (value as GenerationSize) : undefined;
+}
+
+function normalizeImageUrlList(values: Array<string | string[] | undefined>): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+
+  for (const value of values) {
+    if (!value) continue;
+    if (Array.isArray(value)) {
+      value.forEach((entry) => {
+        if (typeof entry === "string") {
+          const trimmed = entry.trim();
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            urls.push(trimmed);
+          }
+        }
+      });
+      continue;
+    }
+
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    urls.push(trimmed);
+  }
+
+  return urls;
+}
+
+function mergeSteering(stylePrompt: string, steeringText: unknown): string {
+  const styleSteering =
+    typeof steeringText === "string" && steeringText.trim()
+      ? steeringText.trim()
+      : "";
+  if (!styleSteering) return stylePrompt;
+  return `${stylePrompt}\n\nStyle steering (separate control): ${styleSteering}`;
+}
+
 export async function POST(request: NextRequest) {
   try {
     const {
@@ -365,12 +409,17 @@ export async function POST(request: NextRequest) {
       customPrompt,
       promptEnhancement,
       attackPromptModifier,
+      motionGuidance,
       referenceImageUrls,
+      generationSize: rawGenerationSize,
       imageModel,
       gptImageQuality,
       visualStyleId,
       customVisualStyle,
       styleSteering,
+      styleReferenceImageUrl,
+      styleReferenceImageUrls,
+      motionGuidanceEnabled,
     } = await request.json();
 
     if (!characterImageUrl) {
@@ -388,19 +437,27 @@ export async function POST(request: NextRequest) {
     const spriteType = (type as SpriteType) || "walk";
     const modelSpecificPrompt = model === "gpt-image-2" ? GPT_IMAGE_2_PROMPTS[spriteType] : undefined;
     const basePrompt = customPrompt || modelSpecificPrompt || PROMPTS[spriteType] || PROMPTS.walk;
-    const steeringPrompt =
-      typeof styleSteering === "string" && styleSteering.trim()
-        ? `\nStyle steering to preserve from character generation: ${styleSteering.trim()}`
-        : "";
-    const stylePrompt = `${getVisualStylePrompt(visualStyleId, customVisualStyle)}${steeringPrompt}`;
+    const stylePrompt = mergeSteering(getVisualStylePrompt(visualStyleId, customVisualStyle), styleSteering);
+    const generationSize = parseGenerationSize(rawGenerationSize);
     const styleAppliedPrompt = `${basePrompt}
 
 Visual style requirements: ${stylePrompt}
 If any earlier wording conflicts with this selected visual style, the selected visual style wins. Keep all frames in this same style.`;
-    const movementGuidance =
-      promptEnhancement && typeof promptEnhancement === "string" && promptEnhancement.trim()
-        ? `\n\nAdditional movement/design guidance to apply to every frame: ${promptEnhancement.trim()}`
-        : "";
+
+    const explicitMotionGuideOverride = typeof motionGuidanceEnabled === "boolean" ? motionGuidanceEnabled : undefined;
+    const motionGuideText = typeof motionGuidance === "string" && motionGuidance.trim()
+      ? motionGuidance.trim()
+      : "";
+    const legacyMotionText = typeof promptEnhancement === "string" && promptEnhancement.trim()
+      ? promptEnhancement.trim()
+      : "";
+    const motionGuidanceText = explicitMotionGuideOverride === false
+      ? ""
+      : motionGuideText || legacyMotionText;
+    const movementGuidance = motionGuidanceText
+      ? `\n\nMotion guidance to apply across all frames: ${motionGuidanceText}`
+      : "";
+
     const attackGuidance =
       spriteType.startsWith("attack") &&
       attackPromptModifier &&
@@ -412,13 +469,23 @@ If any earlier wording conflicts with this selected visual style, the selected v
     const aspectRatio = ASPECT_RATIOS[spriteType] || ASPECT_RATIOS.walk;
 
     // Build image_urls: character image + any reference images (e.g. attack-down for consistency)
-    const imageUrls = [characterImageUrl, ...(referenceImageUrls || [])];
+    const styleReferenceInputs = normalizeImageUrlList([
+      typeof styleReferenceImageUrl === "string" ? styleReferenceImageUrl : undefined,
+      Array.isArray(styleReferenceImageUrls) ? styleReferenceImageUrls : undefined,
+    ]);
+    const imageUrls = normalizeImageUrlList([
+      characterImageUrl,
+      referenceImageUrls,
+      styleReferenceInputs,
+    ]);
 
+    const startedAt = Date.now();
     const image = await generateImage({
       model,
       prompt,
       imageUrls,
       aspectRatio,
+      generationSize,
       gptImageQuality: quality,
     });
 
@@ -427,6 +494,7 @@ If any earlier wording conflicts with this selected visual style, the selected v
       width: image.width,
       height: image.height,
       type: spriteType,
+      elapsedMs: Date.now() - startedAt,
     });
   } catch (error) {
     console.error("Error generating sprite sheet:", error);

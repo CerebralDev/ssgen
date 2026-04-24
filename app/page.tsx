@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect, useCallback, lazy, Suspense } from "react";
+import type { CSSProperties } from "react";
 import { VISUAL_STYLES, type VisualStyleId } from "./lib/visual-styles";
 
 // Dynamically import sandbox components to avoid SSR issues
@@ -52,6 +53,8 @@ type StageId = "character" | "sprites" | "bg-remove" | "frames" | "preview" | "s
 type GameMode = "side-scroller" | "isometric";
 type ImageModel = "nano-banana-pro" | "gpt-image-2";
 type GptImageQuality = "low" | "medium" | "high";
+type CharacterGenerationSize = "512" | "768" | "1024";
+type SpriteGenerationSize = "standard" | "large";
 type IsoMovementMode = "4-way" | "8-way";
 type IsoAction = "walk" | "jump" | "attack" | "idle";
 type IsoDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
@@ -160,6 +163,77 @@ interface PipelineLogEntry {
   message: string;
   detail?: string;
 }
+
+interface SavedCustomStyle {
+  id: string;
+  title: string;
+  description: string;
+  prompt: string;
+  addToStyleList: boolean;
+  createdAt: string;
+}
+
+interface GenerationTiming {
+  id: string;
+  stage: "character" | "sprite" | "background";
+  model: ImageModel;
+  quality: string;
+  size: string;
+  type: string;
+  durationMs: number;
+  createdAt: string;
+}
+
+interface ShadowSettings {
+  width: number;
+  height: number;
+  opacity: number;
+  offsetY: number;
+}
+
+interface SandboxColorSettings {
+  color: string;
+  tone: number;
+  night: boolean;
+}
+
+const STORAGE_KEYS = {
+  savedStyles: "ssgen.savedCustomStyles.v1",
+  timing: "ssgen.generationTiming.v1",
+  apiKeyNote: "ssgen.falApiKeyNote.v1",
+  defaultSaveLocation: "ssgen.defaultSaveLocation.v1",
+  fontScale: "ssgen.fontScale",
+  fontColor: "ssgen.fontColor",
+};
+
+const CHARACTER_SIZE_OPTIONS: Array<{ id: CharacterGenerationSize; label: string; detail: string }> = [
+  { id: "512", label: "512", detail: "fast draft" },
+  { id: "768", label: "768", detail: "balanced" },
+  { id: "1024", label: "1024", detail: "default detail" },
+];
+
+const SPRITE_SIZE_OPTIONS: Array<{ id: SpriteGenerationSize; label: string; detail: string }> = [
+  { id: "standard", label: "Standard", detail: "1K sprite sheets" },
+  { id: "large", label: "Large", detail: "more detail, slower" },
+];
+
+const SANDBOX_BACKGROUND_SWATCHES = [
+  "#151923",
+  "#27364a",
+  "#3f5542",
+  "#70583a",
+  "#7d4450",
+  "#e9e4d0",
+  "#1f1f1f",
+  "#86b6d9",
+];
+
+const DEFAULT_SHADOW_SETTINGS: ShadowSettings = {
+  width: 0.33,
+  height: 6,
+  opacity: 0.35,
+  offsetY: 2,
+};
 
 const THEME_OPTIONS: Array<{ id: ThemeId; label: string; defaultFont: FontId }> = [
   { id: "phosphor", label: "Phosphor", defaultFont: "geist" },
@@ -522,6 +596,11 @@ export default function Home() {
   const [themeId, setThemeId] = useState<ThemeId>("phosphor");
   const [fontId, setFontId] = useState<FontId>("geist");
   const [fontOverrideEnabled, setFontOverrideEnabled] = useState(false);
+  const [fontScale, setFontScale] = useState(1);
+  const [fontColor, setFontColor] = useState("#f3f6ef");
+  const [mainMenuOpen, setMainMenuOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
 
   // Game mode: side-scroller or isometric
   const [gameMode, setGameMode] = useState<GameMode>("side-scroller");
@@ -530,17 +609,27 @@ export default function Home() {
   const [imageModel, setImageModel] = useState<ImageModel>("nano-banana-pro");
   // Quality tier for gpt-image-2 (ignored by nano-banana-pro)
   const [gptImageQuality, setGptImageQuality] = useState<GptImageQuality>("high");
+  const [characterGenerationSize, setCharacterGenerationSize] = useState<CharacterGenerationSize>("1024");
+  const [spriteGenerationSize, setSpriteGenerationSize] = useState<SpriteGenerationSize>("standard");
   const [visualStyleId, setVisualStyleId] = useState<VisualStyleId>("pixel-32");
   const [selectedVisualStyleIds, setSelectedVisualStyleIds] = useState<VisualStyleId[]>(["pixel-32"]);
   const [customVisualStyle, setCustomVisualStyle] = useState("");
+  const [customStyleTitle, setCustomStyleTitle] = useState("");
+  const [customStyleDescription, setCustomStyleDescription] = useState("");
+  const [customStyleAddToList, setCustomStyleAddToList] = useState(true);
+  const [savedCustomStyles, setSavedCustomStyles] = useState<SavedCustomStyle[]>([]);
   const [styleSteeringPrompt, setStyleSteeringPrompt] = useState("");
+  const [styleReferenceImageUrl, setStyleReferenceImageUrl] = useState("");
   const [styleViewMode, setStyleViewMode] = useState<StyleViewMode>("list");
   const [isoMovementMode, setIsoMovementMode] = useState<IsoMovementMode>("4-way");
   const [isoIncludeJump, setIsoIncludeJump] = useState(false);
   const [isoIncludeAttack, setIsoIncludeAttack] = useState(false);
   const [isoIncludeIdle, setIsoIncludeIdle] = useState(false);
+  const [motionGuidanceEnabled, setMotionGuidanceEnabled] = useState(false);
   const [promptEnhancement, setPromptEnhancement] = useState("");
   const [regeneratePromptEnhancement, setRegeneratePromptEnhancement] = useState("");
+  const [selectedGenerationIds, setSelectedGenerationIds] = useState<string[]>([]);
+  const [generationTimings, setGenerationTimings] = useState<GenerationTiming[]>([]);
   const [costEstimate, setCostEstimate] = useState<CostEstimate | null>(null);
   const [manualBudget, setManualBudget] = useState(5);
   const [budgetSource, setBudgetSource] = useState<BudgetSource>("manual");
@@ -566,11 +655,18 @@ export default function Home() {
   const [uploadDragActive, setUploadDragActive] = useState(false);
   const [selectedIsoSpriteId, setSelectedIsoSpriteId] = useState<string | null>(null);
   const [sheetPreviewModal, setSheetPreviewModal] = useState<{ label: string; src: string } | null>(null);
+  const [falApiKeyNote, setFalApiKeyNote] = useState("");
+  const [defaultSaveLocation, setDefaultSaveLocation] = useState("");
   const selectedVisualStyles = VISUAL_STYLES.filter((style) => selectedVisualStyleIds.includes(style.id));
+  const pinnedCustomStyles = savedCustomStyles.filter((style) => style.addToStyleList);
+  const motionGuidanceForRequest = motionGuidanceEnabled && promptEnhancement.trim() ? promptEnhancement.trim() : "";
+  const characterTimingEstimate = averageTiming("character", characterGenerationSize);
+  const spriteTimingEstimate = averageTiming("sprite", spriteGenerationSize);
   const visualStyleRequest = {
     visualStyleId,
     customVisualStyle: visualStyleId === "custom" ? customVisualStyle : "",
     styleSteering: styleSteeringPrompt,
+    styleReferenceImageUrl: styleReferenceImageUrl.trim() || undefined,
   };
   const spriteGenerationCancelledRef = useRef(false);
   const spriteGenerationControllerRef = useRef<AbortController | null>(null);
@@ -589,6 +685,18 @@ export default function Home() {
 
   // Per-layer vertical offsets for side-scroller custom background (px)
   const [customBgLayerOffsets, setCustomBgLayerOffsets] = useState<[number, number, number]>([0, 0, 0]);
+  const [backgroundPromptGuidance, setBackgroundPromptGuidance] = useState("");
+  const [uploadedBackgroundUrl, setUploadedBackgroundUrl] = useState<string | null>(null);
+  const [sandboxPlayerScale, setSandboxPlayerScale] = useState(1);
+  const [shadowSettings, setShadowSettings] = useState<ShadowSettings>(DEFAULT_SHADOW_SETTINGS);
+  const [sandboxColorSettings, setSandboxColorSettings] = useState<SandboxColorSettings>({
+    color: SANDBOX_BACKGROUND_SWATCHES[0],
+    tone: 0,
+    night: false,
+  });
+  const sessionFileInputRef = useRef<HTMLInputElement>(null);
+  const customBackgroundFileInputRef = useRef<HTMLInputElement>(null);
+  const styleReferenceFileInputRef = useRef<HTMLInputElement>(null);
 
   // Step 1: Character generation
   const [characterInputMode, setCharacterInputMode] = useState<"text" | "image">("text");
@@ -744,6 +852,32 @@ export default function Home() {
     const savedFont = window.localStorage.getItem("ssgen.font");
     if (FONT_OPTIONS.some((font) => font.id === savedFont)) setFontId(savedFont as FontId);
     setFontOverrideEnabled(window.localStorage.getItem("ssgen.fontOverride") === "true");
+    const savedFontScale = Number(window.localStorage.getItem(STORAGE_KEYS.fontScale));
+    if (Number.isFinite(savedFontScale) && savedFontScale >= 0.85 && savedFontScale <= 1.35) setFontScale(savedFontScale);
+    const savedFontColor = window.localStorage.getItem(STORAGE_KEYS.fontColor);
+    if (savedFontColor) setFontColor(savedFontColor);
+    const savedApiKeyNote = window.localStorage.getItem(STORAGE_KEYS.apiKeyNote);
+    if (savedApiKeyNote) setFalApiKeyNote(savedApiKeyNote);
+    const savedDefaultSaveLocation = window.localStorage.getItem(STORAGE_KEYS.defaultSaveLocation);
+    if (savedDefaultSaveLocation) setDefaultSaveLocation(savedDefaultSaveLocation);
+    const savedTimings = window.localStorage.getItem(STORAGE_KEYS.timing);
+    if (savedTimings) {
+      try {
+        const parsed = JSON.parse(savedTimings);
+        if (Array.isArray(parsed)) setGenerationTimings(parsed.slice(-100));
+      } catch {
+        // Ignore malformed timing history.
+      }
+    }
+    const savedCustomStylePayload = window.localStorage.getItem(STORAGE_KEYS.savedStyles);
+    if (savedCustomStylePayload) {
+      try {
+        const parsed = JSON.parse(savedCustomStylePayload);
+        if (Array.isArray(parsed)) setSavedCustomStyles(parsed);
+      } catch {
+        // Ignore malformed custom style payloads.
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -776,6 +910,30 @@ export default function Home() {
   useEffect(() => {
     window.localStorage.setItem("ssgen.font", fontId);
   }, [fontId]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.fontScale, String(fontScale));
+  }, [fontScale]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.fontColor, fontColor);
+  }, [fontColor]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.apiKeyNote, falApiKeyNote);
+  }, [falApiKeyNote]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.defaultSaveLocation, defaultSaveLocation);
+  }, [defaultSaveLocation]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.savedStyles, JSON.stringify(savedCustomStyles));
+  }, [savedCustomStyles]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.timing, JSON.stringify(generationTimings.slice(-100)));
+  }, [generationTimings]);
 
   useEffect(() => {
     window.localStorage.setItem("ssgen.fontOverride", String(fontOverrideEnabled));
@@ -1218,6 +1376,169 @@ export default function Home() {
     ]);
   };
 
+  const formatDuration = (durationMs: number) => {
+    if (!Number.isFinite(durationMs)) return "pending";
+    return durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${Math.round(durationMs)}ms`;
+  };
+
+  const recordGenerationTiming = (entry: Omit<GenerationTiming, "id" | "createdAt">) => {
+    const timing: GenerationTiming = {
+      ...entry,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      createdAt: new Date().toISOString(),
+    };
+    setGenerationTimings((prev) => [...prev.slice(-99), timing]);
+  };
+
+  function averageTiming(stage: GenerationTiming["stage"], size: string) {
+    const exact = generationTimings.filter(
+      (entry) => entry.stage === stage && entry.model === imageModel && entry.quality === (imageModel === "gpt-image-2" ? gptImageQuality : "standard") && entry.size === size
+    );
+    const broad = generationTimings.filter((entry) => entry.stage === stage && entry.model === imageModel);
+    const rows = exact.length ? exact : broad;
+    if (!rows.length) return null;
+    return rows.reduce((sum, entry) => sum + entry.durationMs, 0) / rows.length;
+  }
+
+  const saveCustomStylePrompt = () => {
+    if (!customVisualStyle.trim()) {
+      setError("Add a custom style prompt before saving it.");
+      return;
+    }
+    const style: SavedCustomStyle = {
+      id: `custom-${Date.now()}`,
+      title: customStyleTitle.trim() || `Custom style ${savedCustomStyles.length + 1}`,
+      description: customStyleDescription.trim(),
+      prompt: customVisualStyle.trim(),
+      addToStyleList: customStyleAddToList,
+      createdAt: new Date().toISOString(),
+    };
+    setSavedCustomStyles((prev) => [style, ...prev]);
+    setError(null);
+    addPipelineLog("Custom style prompt saved", "success", style.title);
+  };
+
+  const loadCustomStylePrompt = (style: SavedCustomStyle) => {
+    setCustomStyleTitle(style.title);
+    setCustomStyleDescription(style.description);
+    setCustomVisualStyle(style.prompt);
+    setCustomStyleAddToList(style.addToStyleList);
+    setSelectedVisualStyleIds((prev) => Array.from(new Set([...prev, "custom" as VisualStyleId])));
+    setVisualStyleId("custom");
+  };
+
+  const removeSavedCustomStyle = (id: string) => {
+    setSavedCustomStyles((prev) => prev.filter((style) => style.id !== id));
+  };
+
+  const toggleGenerationSelection = (id: string) => {
+    setSelectedGenerationIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  };
+
+  const mergeGuidance = (...parts: Array<string | undefined | null>) =>
+    parts.map((part) => part?.trim()).filter(Boolean).join("\n\n");
+
+  const handleCustomBackgroundUpload = (file?: File | null) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const url = typeof reader.result === "string" ? reader.result : null;
+      if (url) {
+        setUploadedBackgroundUrl(url);
+        setBackgroundMode("custom");
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleStyleReferenceUpload = (file?: File | null) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") setStyleReferenceImageUrl(reader.result);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const exportSessionJson = () => {
+    const payload = {
+      version: 1,
+      savedAt: new Date().toISOString(),
+      gameMode,
+      imageModel,
+      gptImageQuality,
+      characterGenerationSize,
+      spriteGenerationSize,
+      characterPrompt,
+      inputImageUrl,
+      customVisualStyle,
+      customStyleTitle,
+      customStyleDescription,
+      styleSteeringPrompt,
+      styleReferenceImageUrl,
+      motionGuidanceEnabled,
+      promptEnhancement,
+      backgroundPromptGuidance,
+      themeId,
+      fontId,
+      fontOverrideEnabled,
+      fontScale,
+      fontColor,
+      defaultSaveLocation,
+      sideScrollerScales,
+      isometricScales,
+      isometricMapScale,
+      sandboxPlayerScale,
+      shadowSettings,
+      sandboxColorSettings,
+      cacheDir: cacheInfo?.dir,
+      savedCustomStyles,
+    };
+    downloadBlob(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }), `ssgen-session-${Date.now()}.json`);
+  };
+
+  const importSessionJson = (file?: File | null) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const payload = JSON.parse(String(reader.result || "{}"));
+        if (payload.gameMode === "side-scroller" || payload.gameMode === "isometric") setGameMode(payload.gameMode);
+        if (payload.imageModel === "nano-banana-pro" || payload.imageModel === "gpt-image-2") setImageModel(payload.imageModel);
+        if (payload.gptImageQuality === "low" || payload.gptImageQuality === "medium" || payload.gptImageQuality === "high") setGptImageQuality(payload.gptImageQuality);
+        if (payload.characterGenerationSize === "512" || payload.characterGenerationSize === "768" || payload.characterGenerationSize === "1024") setCharacterGenerationSize(payload.characterGenerationSize);
+        if (payload.spriteGenerationSize === "standard" || payload.spriteGenerationSize === "large") setSpriteGenerationSize(payload.spriteGenerationSize);
+        if (typeof payload.characterPrompt === "string") setCharacterPrompt(payload.characterPrompt);
+        if (typeof payload.inputImageUrl === "string") setInputImageUrl(payload.inputImageUrl);
+        if (typeof payload.customVisualStyle === "string") setCustomVisualStyle(payload.customVisualStyle);
+        if (typeof payload.customStyleTitle === "string") setCustomStyleTitle(payload.customStyleTitle);
+        if (typeof payload.customStyleDescription === "string") setCustomStyleDescription(payload.customStyleDescription);
+        if (typeof payload.styleSteeringPrompt === "string") setStyleSteeringPrompt(payload.styleSteeringPrompt);
+        if (typeof payload.styleReferenceImageUrl === "string") setStyleReferenceImageUrl(payload.styleReferenceImageUrl);
+        if (typeof payload.motionGuidanceEnabled === "boolean") setMotionGuidanceEnabled(payload.motionGuidanceEnabled);
+        if (typeof payload.promptEnhancement === "string") setPromptEnhancement(payload.promptEnhancement);
+        if (typeof payload.backgroundPromptGuidance === "string") setBackgroundPromptGuidance(payload.backgroundPromptGuidance);
+        if (THEME_OPTIONS.some((theme) => theme.id === payload.themeId)) setThemeId(payload.themeId);
+        if (FONT_OPTIONS.some((font) => font.id === payload.fontId)) setFontId(payload.fontId);
+        if (typeof payload.fontOverrideEnabled === "boolean") setFontOverrideEnabled(payload.fontOverrideEnabled);
+        if (typeof payload.fontScale === "number") setFontScale(Math.max(0.85, Math.min(1.35, payload.fontScale)));
+        if (typeof payload.fontColor === "string") setFontColor(payload.fontColor);
+        if (typeof payload.defaultSaveLocation === "string") setDefaultSaveLocation(payload.defaultSaveLocation);
+        if (payload.sideScrollerScales) setSideScrollerScales((prev) => ({ ...prev, ...payload.sideScrollerScales }));
+        if (payload.isometricScales) setIsometricScales((prev) => ({ ...prev, ...payload.isometricScales }));
+        if (typeof payload.isometricMapScale === "number") setIsometricMapScale(payload.isometricMapScale);
+        if (typeof payload.sandboxPlayerScale === "number") setSandboxPlayerScale(payload.sandboxPlayerScale);
+        if (payload.shadowSettings) setShadowSettings((prev) => ({ ...prev, ...payload.shadowSettings }));
+        if (payload.sandboxColorSettings) setSandboxColorSettings((prev) => ({ ...prev, ...payload.sandboxColorSettings }));
+        if (Array.isArray(payload.savedCustomStyles)) setSavedCustomStyles(payload.savedCustomStyles);
+        addPipelineLog("Session settings loaded", "success", file.name);
+      } catch {
+        setError("Could not load that session JSON.");
+      }
+    };
+    reader.readAsText(file);
+  };
+
   const beginPipelineActivity = (message: string) => {
     setPipelineStatus("running");
     setPipelineCurrent(message);
@@ -1373,12 +1694,10 @@ export default function Home() {
     setIsoSprites(mergedSprites);
 
     const walkSouth = mergedSprites.find((sprite) => sprite.id === "walk-S")?.url || null;
-    const walkNorth = mergedSprites.find((sprite) => sprite.id === "walk-N")?.url || null;
-    const walkEast = mergedSprites.find((sprite) => sprite.id === "walk-E")?.url || null;
     setWalkSpriteSheetUrl(walkSouth);
-    setJumpSpriteSheetUrl(walkNorth);
-    setAttackSpriteSheetUrl(walkEast);
-    setIdleSpriteSheetUrl(walkEast);
+    setJumpSpriteSheetUrl(null);
+    setAttackSpriteSheetUrl(null);
+    setIdleSpriteSheetUrl(null);
     return mergedSprites;
   }, []);
 
@@ -1444,6 +1763,7 @@ export default function Home() {
     const controller = new AbortController();
     spriteGenerationControllerRef.current = controller;
     addPipelineLog(`POST /api/generate-sprite-sheet`, "info", `${label} . ${imageModel}`);
+    const startedAt = performance.now();
     const response = await fetch("/api/generate-sprite-sheet", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1454,8 +1774,10 @@ export default function Home() {
         referenceImageUrls,
         imageModel,
         gptImageQuality,
+        generationSize: spriteGenerationSize,
         ...visualStyleRequest,
-        promptEnhancement: promptText,
+        motionGuidance: promptText,
+        motionGuidanceEnabled,
         attackPromptModifier,
       }),
     });
@@ -1467,7 +1789,16 @@ export default function Home() {
 
     const cachedUrl = await cacheImage(data.imageUrl, type, "generated");
     prefetchImage(cachedUrl || data.imageUrl);
-    addPipelineLog(`${label} generated`, "success", cachedUrl ? "cached locally" : "remote image ready");
+    const elapsedMs = Number(data.elapsedMs) || performance.now() - startedAt;
+    recordGenerationTiming({
+      stage: "sprite",
+      model: imageModel,
+      quality: imageModel === "gpt-image-2" ? gptImageQuality : "standard",
+      size: spriteGenerationSize,
+      type,
+      durationMs: elapsedMs,
+    });
+    addPipelineLog(`${label} generated`, "success", `${cachedUrl ? "cached locally" : "remote image ready"} . ${formatDuration(elapsedMs)}`);
     return {
       imageUrl: data.imageUrl as string,
       cachedUrl: cachedUrl || null,
@@ -1508,10 +1839,11 @@ export default function Home() {
         const style = VISUAL_STYLES.find((candidateStyle) => candidateStyle.id === styleId) || VISUAL_STYLES[0];
         const customStyleForRequest = style.id === "custom" ? customVisualStyle : "";
         const requestBody = characterInputMode === "image"
-          ? { imageUrl: inputImageUrl, prompt: characterPrompt || undefined, imageModel, gptImageQuality, visualStyleId: style.id, customVisualStyle: customStyleForRequest, styleSteering: styleSteeringPrompt }
-          : { prompt: characterPrompt, imageModel, gptImageQuality, visualStyleId: style.id, customVisualStyle: customStyleForRequest, styleSteering: styleSteeringPrompt };
+          ? { imageUrl: inputImageUrl, prompt: characterPrompt || undefined, imageModel, gptImageQuality, generationSize: characterGenerationSize, visualStyleId: style.id, customVisualStyle: customStyleForRequest, styleSteering: styleSteeringPrompt, styleReferenceImageUrl: styleReferenceImageUrl.trim() || undefined }
+          : { prompt: characterPrompt, imageModel, gptImageQuality, generationSize: characterGenerationSize, visualStyleId: style.id, customVisualStyle: customStyleForRequest, styleSteering: styleSteeringPrompt, styleReferenceImageUrl: styleReferenceImageUrl.trim() || undefined };
 
         addPipelineLog(`POST /api/generate-character`, "info", `${style.label} . ${imageModel}`);
+        const startedAt = performance.now();
         const response = await fetch("/api/generate-character", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1526,7 +1858,16 @@ export default function Home() {
 
         const cachedUrl = await cacheImage(data.imageUrl, `character-${style.id}`, "generated");
         prefetchImage(cachedUrl || data.imageUrl);
-        addPipelineLog(`${style.label} candidate ready`, "success", cachedUrl ? "cached locally" : "remote image ready");
+        const elapsedMs = Number(data.elapsedMs) || performance.now() - startedAt;
+        recordGenerationTiming({
+          stage: "character",
+          model: imageModel,
+          quality: imageModel === "gpt-image-2" ? gptImageQuality : "standard",
+          size: characterGenerationSize,
+          type: style.id,
+          durationMs: elapsedMs,
+        });
+        addPipelineLog(`${style.label} candidate ready`, "success", `${cachedUrl ? "cached locally" : "remote image ready"} . ${formatDuration(elapsedMs)}`);
         return {
           styleId: style.id,
           styleLabel: style.label,
@@ -1631,7 +1972,7 @@ export default function Home() {
             type: sprite.apiType,
             label: sprite.label,
             referenceImageUrls: getIsoReferenceUrls(sprite, generatedSprites),
-            promptText: promptEnhancement,
+            promptText: motionGuidanceForRequest,
             characterImageUrlOverride: spriteSourceImageUrl,
           });
           generatedSprites.push({
@@ -1651,7 +1992,7 @@ export default function Home() {
         const labels = ["Walk", "Jump", "Attack", "Idle"];
         pendingSideTypesRef.current = ["walk", "jump", "attack", "idle"];
         beginSpriteGenerationProgress(labels);
-        const walkResult = await generateSpriteAsset({ type: "walk", label: "Walk", characterImageUrlOverride: spriteSourceImageUrl });
+        const walkResult = await generateSpriteAsset({ type: "walk", label: "Walk", promptText: motionGuidanceForRequest, characterImageUrlOverride: spriteSourceImageUrl });
         setWalkSpriteSheetUrl(walkResult.imageUrl);
         generatedSideResultsRef.current.walk = walkResult.imageUrl;
         pendingSideTypesRef.current = ["jump", "attack", "idle"];
@@ -1662,6 +2003,7 @@ export default function Home() {
           type: "jump",
           label: "Jump",
           referenceImageUrls: [walkResult.imageUrl],
+          promptText: motionGuidanceForRequest,
           characterImageUrlOverride: spriteSourceImageUrl,
         });
         setJumpSpriteSheetUrl(jumpResult.imageUrl);
@@ -1674,6 +2016,7 @@ export default function Home() {
           type: "attack",
           label: "Attack",
           referenceImageUrls: [walkResult.imageUrl, jumpResult.imageUrl],
+          promptText: motionGuidanceForRequest,
           characterImageUrlOverride: spriteSourceImageUrl,
         });
         setAttackSpriteSheetUrl(attackResult.imageUrl);
@@ -1686,6 +2029,7 @@ export default function Home() {
           type: "idle",
           label: "Idle",
           referenceImageUrls: [walkResult.imageUrl, jumpResult.imageUrl],
+          promptText: motionGuidanceForRequest,
           characterImageUrlOverride: spriteSourceImageUrl,
         });
         setIdleSpriteSheetUrl(idleResult.imageUrl);
@@ -1764,7 +2108,7 @@ export default function Home() {
             type: sprite.apiType,
             label: sprite.label,
             referenceImageUrls: getIsoReferenceUrls(sprite, generatedSprites),
-            promptText: promptEnhancement,
+            promptText: motionGuidanceForRequest,
           });
           generatedSprites.push({ ...sprite, url: result.imageUrl, cachedUrl: result.cachedUrl });
           partialGeneratedSpritesRef.current = [...generatedSprites];
@@ -1798,7 +2142,7 @@ export default function Home() {
               ? existing.walk ? [existing.walk] : undefined
               : [existing.walk, existing.jump].filter(Boolean) as string[];
           const label = type[0].toUpperCase() + type.slice(1);
-          const result = await generateSpriteAsset({ type, label, referenceImageUrls: refs });
+          const result = await generateSpriteAsset({ type, label, referenceImageUrls: refs, promptText: motionGuidanceForRequest });
           existing[type] = result.imageUrl;
           generatedSideResultsRef.current = { ...existing };
           pendingSideTypesRef.current = remaining.slice(index + 1);
@@ -1827,6 +2171,83 @@ export default function Home() {
     spriteGenerationCancelledRef.current = true;
     spriteGenerationControllerRef.current?.abort();
     setShowCancelGenerationConfirm(false);
+  };
+
+  const regenerateSelectedSprites = async () => {
+    const selectedIds = selectedGenerationIds;
+    const spriteSourceImageUrl = characterSourceImageUrl;
+    if (!selectedIds.length) {
+      setError("Select one or more sprite sheet thumbnails to regenerate.");
+      return;
+    }
+    if (!spriteSourceImageUrl) {
+      setError("A locked character image is required before regenerating sprite sheets.");
+      return;
+    }
+    setError(null);
+    setIsGeneratingSpriteSheet(true);
+    beginSpriteGenerationProgress(selectedIds);
+    try {
+      const extraGuidance = mergeGuidance(motionGuidanceForRequest, regeneratePromptEnhancement);
+      if (gameMode === "isometric") {
+        let working = [...isoSprites];
+        const specs = working.length ? working : buildIsoSprites({
+          movementMode: isoMovementMode,
+          includeJump: isoIncludeJump,
+          includeAttack: isoIncludeAttack,
+          includeIdle: isoIncludeIdle,
+        });
+        working = specs;
+        const generated: IsoSprite[] = working.filter((sprite) => sprite.url);
+        for (let index = 0; index < selectedIds.length; index += 1) {
+          const id = selectedIds[index];
+          const sprite = working.find((item) => item.id === id);
+          if (!sprite) continue;
+          setRegeneratingSpriteSheet(id);
+          const result = await generateSpriteAsset({
+            type: sprite.apiType,
+            label: sprite.label,
+            referenceImageUrls: getIsoReferenceUrls(sprite, generated),
+            promptText: extraGuidance,
+            characterImageUrlOverride: spriteSourceImageUrl,
+          });
+          working = working.map((item) =>
+            item.id === id ? { ...item, url: result.imageUrl, cachedUrl: result.cachedUrl, bgRemovedUrl: null, cachedBgUrl: null, frames: [] } : item
+          );
+          generated.push({ ...sprite, url: result.imageUrl, cachedUrl: result.cachedUrl });
+          setIsoSprites(working);
+          advanceSpriteGenerationProgress(sprite.label, selectedIds[index + 1] || null);
+        }
+      } else {
+        for (let index = 0; index < selectedIds.length; index += 1) {
+          const type = selectedIds[index] as "walk" | "jump" | "attack" | "idle";
+          if (!["walk", "jump", "attack", "idle"].includes(type)) continue;
+          const label = type[0].toUpperCase() + type.slice(1);
+          setRegeneratingSpriteSheet(type);
+          const result = await generateSpriteAsset({
+            type,
+            label,
+            referenceImageUrls: getSideScrollerReferenceUrls(type),
+            promptText: extraGuidance,
+            characterImageUrlOverride: spriteSourceImageUrl,
+          });
+          if (type === "walk") setWalkSpriteSheetUrl(result.imageUrl);
+          if (type === "jump") setJumpSpriteSheetUrl(result.imageUrl);
+          if (type === "attack") setAttackSpriteSheetUrl(result.imageUrl);
+          if (type === "idle") setIdleSpriteSheetUrl(result.imageUrl);
+          advanceSpriteGenerationProgress(label, selectedIds[index + 1] || null);
+        }
+      }
+      setSelectedGenerationIds([]);
+      addPipelineLog("Selected sprite sheets regenerated", "success");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to regenerate selected sheets");
+      addPipelineLog(err instanceof Error ? err.message : "Failed to regenerate selected sheets", "error");
+    } finally {
+      setRegeneratingSpriteSheet(null);
+      finishSpriteGenerationProgress();
+      setIsGeneratingSpriteSheet(false);
+    }
   };
 
   // Map internal slot names to API sprite types based on game mode
@@ -2127,6 +2548,8 @@ export default function Home() {
           characterPrompt: characterPrompt || "game character",
           imageModel,
           gptImageQuality,
+          generationSize: spriteGenerationSize,
+          backgroundPromptGuidance,
           ...visualStyleRequest,
         }),
       });
@@ -2143,6 +2566,8 @@ export default function Home() {
         layer3Url: data.layer3Url,
       });
       setBackgroundMode("custom");
+      const elapsedMs = Number(data.elapsedMs);
+      if (elapsedMs) recordGenerationTiming({ stage: "background", model: imageModel, quality: imageModel === "gpt-image-2" ? gptImageQuality : "standard", size: spriteGenerationSize, type: "side-scroller", durationMs: elapsedMs });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to generate background");
     } finally {
@@ -2166,6 +2591,8 @@ export default function Home() {
           mode: "isometric",
           imageModel,
           gptImageQuality,
+          generationSize: spriteGenerationSize,
+          backgroundPromptGuidance,
           ...visualStyleRequest,
         }),
       });
@@ -2177,6 +2604,8 @@ export default function Home() {
       }
 
       setIsometricMapUrl(data.mapUrl);
+      const elapsedMs = Number(data.elapsedMs);
+      if (elapsedMs) recordGenerationTiming({ stage: "background", model: imageModel, quality: imageModel === "gpt-image-2" ? gptImageQuality : "standard", size: spriteGenerationSize, type: "isometric-map", durationMs: elapsedMs });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to generate isometric map");
     } finally {
@@ -2203,6 +2632,8 @@ export default function Home() {
           existingLayers: customBackgroundLayers,
           imageModel,
           gptImageQuality,
+          generationSize: spriteGenerationSize,
+          backgroundPromptGuidance,
           ...visualStyleRequest,
         }),
       });
@@ -2723,6 +3154,18 @@ export default function Home() {
       sideScrollerScales,
       isometricScales,
       isometricMapScale,
+      sandboxPlayerScale,
+      shadowSettings,
+      sandboxColorSettings,
+      backgroundPromptGuidance,
+      generation: {
+        imageModel,
+        gptImageQuality,
+        characterGenerationSize,
+        spriteGenerationSize,
+        motionGuidanceEnabled,
+        motionGuidance: motionGuidanceForRequest,
+      },
       customBgLayerOffsets,
       grid: {
         walk: { cols: walkGridCols, rows: walkGridRows, x: walkVerticalDividers, y: walkHorizontalDividers },
@@ -2779,11 +3222,9 @@ export default function Home() {
         addPipelineLog("Character candidate already locked", "success");
       }
 
-      const sheetsReady =
-        walkSpriteSheetUrl &&
-        jumpSpriteSheetUrl &&
-        attackSpriteSheetUrl &&
-        (gameMode === "isometric" || idleSpriteSheetUrl);
+      const sheetsReady = gameMode === "isometric"
+        ? isoSprites.length > 0 && isoSprites.filter((sprite) => sprite.generated).every((sprite) => Boolean(sprite.url))
+        : walkSpriteSheetUrl && jumpSpriteSheetUrl && attackSpriteSheetUrl && idleSpriteSheetUrl;
 
       if (!sheetsReady) {
         setPipelineCurrent("Generating sprite sheets");
@@ -2797,11 +3238,9 @@ export default function Home() {
         return;
       }
 
-      const cutoutsReady =
-        walkBgRemovedUrl &&
-        jumpBgRemovedUrl &&
-        attackBgRemovedUrl &&
-        (gameMode === "isometric" || idleBgRemovedUrl);
+      const cutoutsReady = gameMode === "isometric"
+        ? isoSprites.length > 0 && isoSprites.filter((sprite) => sprite.url).every((sprite) => Boolean(sprite.bgRemovedUrl))
+        : walkBgRemovedUrl && jumpBgRemovedUrl && attackBgRemovedUrl && idleBgRemovedUrl;
 
       if (!cutoutsReady) {
         setPipelineCurrent("Removing sprite backgrounds");
@@ -2831,8 +3270,8 @@ export default function Home() {
 
   const stages = [
     { id: "character" as StageId, name: "Character", hint: "prompt -> portrait", icon: "person", done: Boolean(characterImageUrl), meta: characterCandidates.length ? `${characterCandidates.length}` : "new" },
-    { id: "sprites" as StageId, name: "Sprite sheets", hint: "walk . jump . atk", icon: "film", done: Boolean(walkSpriteSheetUrl && jumpSpriteSheetUrl && attackSpriteSheetUrl), meta: gameMode === "isometric" ? `${isoSprites.filter((sprite) => sprite.url).length}` : "4x" },
-    { id: "bg-remove" as StageId, name: "Cut-out", hint: "bria transparency", icon: "eraser", done: Boolean(walkBgRemovedUrl && jumpBgRemovedUrl && attackBgRemovedUrl), meta: "alpha" },
+    { id: "sprites" as StageId, name: "Sprite sheets", hint: "walk . jump . atk", icon: "film", done: gameMode === "isometric" ? isoSprites.length > 0 && isoSprites.filter((sprite) => sprite.generated).every((sprite) => Boolean(sprite.url)) : Boolean(walkSpriteSheetUrl && jumpSpriteSheetUrl && attackSpriteSheetUrl), meta: gameMode === "isometric" ? `${isoSprites.filter((sprite) => sprite.url).length}` : "4x" },
+    { id: "bg-remove" as StageId, name: "Cut-out", hint: "bria transparency", icon: "eraser", done: gameMode === "isometric" ? isoSprites.some((sprite) => Boolean(sprite.bgRemovedUrl)) : Boolean(walkBgRemovedUrl && jumpBgRemovedUrl && attackBgRemovedUrl), meta: "alpha" },
     { id: "frames" as StageId, name: "Frames", hint: "grid . tight bounds", icon: "grid", done: walkExtractedFrames.length > 0, meta: String(walkExtractedFrames.length || 0) },
     { id: "preview" as StageId, name: "Animation", hint: "fps & direction", icon: "play", done: walkExtractedFrames.length > 0, meta: `${fps}fps` },
     { id: "sandbox" as StageId, name: "Sandbox", hint: "playtest + map", icon: "gamepad", done: completedSteps.has(6), meta: gameMode === "isometric" ? "iso" : "2d" },
@@ -2925,7 +3364,6 @@ export default function Home() {
     },
   };
 
-  const activeSheetData = sheetMap[activeSheet];
   const positionsForCount = (count: number) => Array.from({ length: Math.max(0, count - 1) }, (_, index) => ((index + 1) / count) * 100);
   const applyGridToActiveSheet = (cols: number, rows: number) => {
     const nextCols = Math.max(1, Math.min(12, Math.round(cols)));
@@ -2984,8 +3422,6 @@ export default function Home() {
       activeSheetData.setGridRows(next.length + 1);
     }
   };
-  const activeFrames = activeSheetData.frames;
-  const visibleFrame = activeFrames[currentFrameIndex % Math.max(1, activeFrames.length)];
   const isoSpriteSpecs = gameMode === "isometric"
     ? (isoSprites.length ? isoSprites : buildIsoSprites({
         movementMode: isoMovementMode,
@@ -2994,6 +3430,22 @@ export default function Home() {
         includeIdle: isoIncludeIdle,
       }))
     : [];
+  const selectedIsoSprite = gameMode === "isometric"
+    ? isoSpriteSpecs.find((sprite) => sprite.id === selectedIsoSpriteId) || isoSpriteSpecs[0] || null
+    : null;
+  const activeSheetData = selectedIsoSprite
+    ? {
+        ...sheetMap[selectedIsoSprite.action],
+        label: selectedIsoSprite.label,
+        fallback: sheetMap[selectedIsoSprite.action].fallback,
+        url: selectedIsoSprite.bgRemovedUrl || selectedIsoSprite.url,
+        sheetUrl: selectedIsoSprite.url,
+        bgUrl: selectedIsoSprite.bgRemovedUrl,
+        frames: selectedIsoSprite.frames,
+      }
+    : sheetMap[activeSheet];
+  const activeFrames = activeSheetData.frames;
+  const visibleFrame = activeFrames[currentFrameIndex % Math.max(1, activeFrames.length)];
   const sheetPreviewItems = gameMode === "isometric"
     ? isoSpriteSpecs
     : (["walk", "jump", "attack", "idle"] as const).map((sheet) => ({
@@ -3421,10 +3873,17 @@ export default function Home() {
       <section className="sheet-queue">
         <div className="sheet-queue-head">
           <div>
-            <span className="crumb">Generation queue</span>
-            <h3>{isGeneratingSpriteSheet ? "Sprite sheets generating" : cancelledGenerationSummary ? "Queue paused" : "Sprite sheet previews"}</h3>
+            <span className="crumb">Sprite Sheet Generations</span>
+            <h3>{isGeneratingSpriteSheet ? "Generating sequentially" : cancelledGenerationSummary ? "Queue paused" : "Generated sheets"}</h3>
           </div>
           <div className="button-row">
+            <input
+              className="studio-input regen-input"
+              value={regeneratePromptEnhancement}
+              onChange={(event) => setRegeneratePromptEnhancement(event.target.value)}
+              placeholder="Optional guidance for selected regeneration"
+            />
+            <button className="btn" onClick={regenerateSelectedSprites} disabled={isGeneratingSpriteSheet || selectedGenerationIds.length === 0}>Regenerate selected</button>
             {isGeneratingSpriteSheet && <button className="btn danger" onClick={() => setShowCancelGenerationConfirm(true)}>Cancel queue</button>}
             {cancelledGenerationSummary && (
               <>
@@ -3442,22 +3901,37 @@ export default function Home() {
             const sheet = item.action === "jump" ? "jump" : item.action === "attack" ? "attack" : item.action === "idle" ? "idle" : "walk";
             const src = item.bgRemovedUrl || item.url;
             const pending = isGeneratingSpriteSheet && !src;
+            const selected = selectedGenerationIds.includes(item.id);
+            const loadSheet = () => {
+              if (gameMode === "isometric") setSelectedIsoSpriteId(item.id);
+              setActiveSheet(sheet as "walk" | "jump" | "attack" | "idle");
+            };
             return (
-              <div key={item.id} className={`sheet-preview-card ${src ? "ready" : pending ? "running" : "pending"}`}>
-                {src ? <img src={src} alt={item.label} onClick={() => setSheetPreviewModal({ label: item.label, src })} /> : <span className="preview-pending">{pending ? <i className="phos-loader" /> : "pending"}</span>}
+              <div key={item.id} className={`sheet-preview-card ${src ? "ready" : pending ? "running" : "pending"} ${selected ? "selected" : ""}`} onClick={loadSheet}>
+                <button
+                  className={`sheet-select ${selected ? "on" : ""}`}
+                  title={`Select ${item.label} for regeneration`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    toggleGenerationSelection(item.id);
+                  }}
+                >
+                  <span aria-hidden="true" />
+                </button>
+                {src ? <img src={src} alt={item.label} style={{ transform: "flipX" in item && item.flipX ? "scaleX(-1)" : undefined }} /> : <span className="preview-pending">{pending ? <i className="phos-loader" /> : "pending"}</span>}
                 <div className="sheet-preview-meta">
                   <b>{item.label}</b>
-                  <span>{src ? "ready" : pending ? "generating" : "queued"}</span>
+                  <span>{regeneratingSpriteSheet === item.id ? "regenerating" : src ? "ready" : pending ? "generating" : "queued"}</span>
                 </div>
                 <button
                   className="sheet-goto"
-                  title={`Open ${item.label}`}
-                  onClick={() => {
-                    if (gameMode === "isometric") setSelectedIsoSpriteId(item.id);
-                    setActiveSheet(sheet as "walk" | "jump" | "attack" | "idle");
+                  title={`Preview ${item.label}`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (src) setSheetPreviewModal({ label: item.label, src });
                   }}
                 >
-                  open
+                  <span className="eye-dot" aria-hidden="true" />
                 </button>
               </div>
             );
@@ -3487,6 +3961,7 @@ export default function Home() {
                 ref={activeSheetData.ref}
                 src={activeSheetData.url || activeSheetData.fallback}
                 alt={`${activeSheetData.label} sprite sheet`}
+                style={{ transform: selectedIsoSprite?.flipX ? "scaleX(-1)" : undefined }}
                 onLoad={(event) => {
                   const image = event.currentTarget;
                   const dims = { width: image.naturalWidth, height: image.naturalHeight };
@@ -3587,8 +4062,14 @@ export default function Home() {
               idleFrames={idleExtractedFrames}
               fps={fps}
               customBackgroundLayers={backgroundMode === "custom" ? customBackgroundLayers : undefined}
+              customBackgroundUrl={backgroundMode === "custom" ? uploadedBackgroundUrl : null}
               spriteScales={sideScrollerScales}
               customBgLayerOffsets={customBgLayerOffsets}
+              sandboxPlayerScale={sandboxPlayerScale}
+              shadowSettings={shadowSettings}
+              lightingSettings={sandboxColorSettings.night ? { enabled: true, color: "#07111f", intensity: 0.45 } : undefined}
+              backgroundColor={sandboxColorSettings.color}
+              backgroundTone={{ color: sandboxColorSettings.tone >= 0 ? "#ffffff" : "#000000", opacity: Math.min(0.65, Math.abs(sandboxColorSettings.tone)) }}
             />
           )}
         </Suspense>
@@ -3626,13 +4107,48 @@ export default function Home() {
               {field("Idle scale", slider(sideScrollerScales.idle, 0.4, 2.5, 0.05, (value) => setSideScrollerScales((prev) => ({ ...prev, idle: value })), "x"))}
               {field("Layer 1 offset", slider(customBgLayerOffsets[0], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [value, prev[1], prev[2]]), "px"))}
               {field("Layer 2 offset", slider(customBgLayerOffsets[1], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [prev[0], value, prev[2]]), "px"))}
+              {field("Player scale", slider(sandboxPlayerScale, 0.5, 2.5, 0.05, setSandboxPlayerScale, "x"), "play area only")}
+              {field("Shadow width", slider(shadowSettings.width, 0.1, 1.2, 0.01, (value) => setShadowSettings((prev) => ({ ...prev, width: value })), "x"))}
+              {field("Shadow height", slider(shadowSettings.height, 2, 24, 1, (value) => setShadowSettings((prev) => ({ ...prev, height: value })), "px"))}
+              {field("Shadow opacity", slider(shadowSettings.opacity, 0, 0.8, 0.02, (value) => setShadowSettings((prev) => ({ ...prev, opacity: value })), ""))}
+              {field("Shadow distance", slider(shadowSettings.offsetY, -30, 40, 1, (value) => setShadowSettings((prev) => ({ ...prev, offsetY: value })), "px"))}
             </>
           )}
         </div>
+        {gameMode === "side-scroller" && (
+          <div className="sandbox-background-controls">
+            <div className="palette-row">
+              {SANDBOX_BACKGROUND_SWATCHES.map((color) => (
+                <button
+                  key={color}
+                  className={`swatch ${sandboxColorSettings.color === color ? "on" : ""}`}
+                  style={{ background: color }}
+                  title={color}
+                  onClick={() => setSandboxColorSettings((prev) => ({ ...prev, color }))}
+                />
+              ))}
+            </div>
+            <div className="button-row">
+              <button className={`btn ${sandboxColorSettings.night ? "primary" : "ghost"}`} onClick={() => setSandboxColorSettings((prev) => ({ ...prev, night: !prev.night }))}>{sandboxColorSettings.night ? "Night on" : "Day"}</button>
+              <button className="btn ghost" onClick={() => customBackgroundFileInputRef.current?.click()}>Upload background</button>
+              <input ref={customBackgroundFileInputRef} type="file" accept="image/*" hidden onChange={(event) => handleCustomBackgroundUpload(event.target.files?.[0])} />
+            </div>
+            {field("Background tone", slider(sandboxColorSettings.tone, -0.65, 0.65, 0.05, (value) => setSandboxColorSettings((prev) => ({ ...prev, tone: value })), ""))}
+            {field("Background prompt guidance", (
+              <textarea
+                className="studio-textarea compact"
+                value={backgroundPromptGuidance}
+                onChange={(event) => setBackgroundPromptGuidance(event.target.value)}
+                placeholder="Optional. Example: dusky pine forest with readable midground paths; avoid busy detail behind the character."
+              />
+            ), "background generation")}
+          </div>
+        )}
         <div className="button-row export-row">
           <button className="btn primary" onClick={exportAllFrames}>Export frames</button>
           <button className="btn ghost" onClick={exportSettingsJson}>Export settings</button>
           <button className="btn ghost" onClick={() => setTweaksOpen(true)}>Open tweaks panel</button>
+          <button className="btn ghost" onClick={gameMode === "isometric" ? generateIsometricMap : generateBackground} disabled={isGeneratingBackground}>{isGeneratingBackground && <span className="phos-loader" />}Generate background</button>
         </div>
       </section>
     </div>
@@ -3740,7 +4256,27 @@ export default function Home() {
               {(["low", "medium", "high"] as const).map((quality) => <button key={quality} className={gptImageQuality === quality ? "on" : ""} onClick={() => setGptImageQuality(quality)}>{quality}</button>)}
             </div>
           )}
+          {field("Character size", (
+            <div className="seg">
+              {CHARACTER_SIZE_OPTIONS.map((option) => <button key={option.id} title={option.detail} className={characterGenerationSize === option.id ? "on" : ""} onClick={() => setCharacterGenerationSize(option.id)}>{option.label}</button>)}
+            </div>
+          ), characterTimingEstimate ? `avg ${formatDuration(characterTimingEstimate)}` : "pending runs")}
+          {field("Sheet size", (
+            <div className="seg">
+              {SPRITE_SIZE_OPTIONS.map((option) => <button key={option.id} title={option.detail} className={spriteGenerationSize === option.id ? "on" : ""} onClick={() => setSpriteGenerationSize(option.id)}>{option.label}</button>)}
+            </div>
+          ), spriteTimingEstimate ? `avg ${formatDuration(spriteTimingEstimate)}` : "pending runs")}
+          <p className="field-note">Generation time estimates appear after this browser has completed matching runs.</p>
           {field("Attack modifier", <input className="studio-input" value={attackPromptModifier} onChange={(event) => setAttackPromptModifier(event.target.value)} placeholder="ice slash, web shot..." />)}
+          {checkbox(motionGuidanceEnabled, setMotionGuidanceEnabled, "Motion guidance")}
+          {field("Motion guidance", (
+            <textarea
+              className="studio-textarea compact"
+              value={promptEnhancement}
+              onChange={(event) => setPromptEnhancement(event.target.value)}
+              placeholder="Optional for sprite sheets. Examples: spider gait with eight alternating legs; wolf lope with forelegs leading; floating robe with no footsteps."
+            />
+          ), motionGuidanceEnabled && !promptEnhancement.trim() ? "enabled, empty" : "sprite prompts")}
         </>
       ))}
       {section("style", stageId === "character" ? "Character style" : "Sheet config", (
@@ -3760,10 +4296,38 @@ export default function Home() {
                   placeholder="Optional. Applied to every selected candidate. Example: preserve round eyes and cloak shape; add stronger rim lighting."
                 />
               ), "all candidates")}
+              {field("Style image URL", (
+                <div className="stacked-control">
+                  <input
+                    className="studio-input"
+                    value={styleReferenceImageUrl}
+                    onChange={(event) => setStyleReferenceImageUrl(event.target.value)}
+                    placeholder="Optional style reference image URL or uploaded image"
+                  />
+                  <div className="button-row">
+                    <button className="btn ghost" onClick={() => styleReferenceFileInputRef.current?.click()}>Upload style image</button>
+                    {styleReferenceImageUrl && <button className="btn ghost" onClick={() => setStyleReferenceImageUrl("")}>Clear</button>}
+                  </div>
+                  <input ref={styleReferenceFileInputRef} type="file" accept="image/*" hidden onChange={(event) => handleStyleReferenceUpload(event.target.files?.[0])} />
+                </div>
+              ), "character reference")}
               {checkbox(selectedVisualStyleIds.includes("custom"), (checked) => {
                 if (checked) setSelectedVisualStyleIds((prev) => Array.from(new Set([...prev, "custom" as VisualStyleId])));
                 else setSelectedVisualStyleIds((prev) => prev.filter((id) => id !== "custom"));
               }, "Custom style candidate")}
+              {pinnedCustomStyles.length > 0 && (
+                <div className="saved-style-list">
+                  <span className="field-note">Saved custom styles</span>
+                  {pinnedCustomStyles.map((style) => (
+                    <button key={style.id} className="saved-style-chip" onClick={() => loadCustomStylePrompt(style)} title={style.description || style.prompt}>
+                      <b>{style.title}</b>
+                      {style.description && <em>{style.description}</em>}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {field("Style title", <input className="studio-input" value={customStyleTitle} onChange={(event) => setCustomStyleTitle(event.target.value)} placeholder="My painterly boss style" />)}
+              {field("Description", <input className="studio-input" value={customStyleDescription} onChange={(event) => setCustomStyleDescription(event.target.value)} placeholder="Short note for loading later" />)}
               {field("Custom style candidate", (
                 <textarea
                   className={`studio-textarea compact ${selectedVisualStyleIds.includes("custom") && !customVisualStyle.trim() ? "invalid" : ""}`}
@@ -3772,6 +4336,26 @@ export default function Home() {
                   placeholder="Required for custom candidate. Example: low-poly toy sculpt with thick ink outlines and chalky edge highlights."
                 />
               ), selectedVisualStyleIds.includes("custom") ? "required" : undefined)}
+              {checkbox(customStyleAddToList, setCustomStyleAddToList, "Add to style list")}
+              <div className="button-row">
+                <button className="btn" onClick={saveCustomStylePrompt}>Save style prompt</button>
+                {savedCustomStyles.length > 0 && (
+                  <select className="studio-input" onChange={(event) => {
+                    const style = savedCustomStyles.find((item) => item.id === event.target.value);
+                    if (style) loadCustomStylePrompt(style);
+                  }} value="">
+                    <option value="">Load saved...</option>
+                    {savedCustomStyles.map((style) => <option key={style.id} value={style.id}>{style.title}</option>)}
+                  </select>
+                )}
+              </div>
+              {savedCustomStyles.length > 0 && (
+                <div className="saved-style-manage">
+                  {savedCustomStyles.slice(0, 4).map((style) => (
+                    <button key={style.id} className="btn ghost mini" onClick={() => removeSavedCustomStyle(style.id)}>Remove {style.title}</button>
+                  ))}
+                </div>
+              )}
             </>
           ) : (
             <>
@@ -3797,14 +4381,7 @@ export default function Home() {
           {checkbox(isoIncludeJump, setIsoIncludeJump, "Include jump")}
           {checkbox(isoIncludeAttack, setIsoIncludeAttack, "Include attack")}
           {checkbox(isoIncludeIdle, setIsoIncludeIdle, "Include idle")}
-          {field("Isometric rig prompt note", (
-            <textarea
-              className="studio-textarea compact"
-              value={promptEnhancement}
-              onChange={(event) => setPromptEnhancement(event.target.value)}
-              placeholder="Optional. Sent only with isometric sprite generation; leave empty to omit."
-            />
-          ), "iso only")}
+          <p className="field-note">Use Motion guidance in the Generation panel for side-scroller and isometric movement steering.</p>
           {field("Map scale", slider(isometricMapScale, 0.5, 3, 0.05, setIsometricMapScale, "x"))}
         </>
       ))}
@@ -3834,6 +4411,10 @@ export default function Home() {
       className="studio-app"
       data-theme={themeId}
       data-font={effectiveFontId}
+      style={{
+        "--app-font-scale": fontScale,
+        "--app-font-color": fontColor,
+      } as CSSProperties}
       ref={containerRef}
       onMouseMove={(event) => {
         const rect = event.currentTarget.getBoundingClientRect();
@@ -3843,7 +4424,19 @@ export default function Home() {
       <header className="topbar">
         <div className="brand">
           <div className="brand-mark">{Array.from({ length: 16 }).map((_, index) => <i key={index} />)}</div>
-          <div className="brand-name">ssgen<small>/ studio</small></div>
+          <div className="brand-name">ssgen</div>
+          <button className="menu-button" title="Application menu" onClick={() => setMainMenuOpen((open) => !open)}><span /><span /><span /></button>
+          {mainMenuOpen && (
+            <div className="app-menu">
+              <button onClick={() => { exportSessionJson(); setMainMenuOpen(false); }}>Save session</button>
+              <button onClick={() => { sessionFileInputRef.current?.click(); setMainMenuOpen(false); }}>Load session</button>
+              <button onClick={() => { setSettingsOpen(true); setMainMenuOpen(false); }}>Settings</button>
+              <button onClick={() => { setThemeOpen(true); setMainMenuOpen(false); }}>Theme</button>
+              <button onClick={() => { setHelpOpen(true); setMainMenuOpen(false); }}>Help / about</button>
+              <button onClick={() => { refreshCacheInfo(); setMainMenuOpen(false); }}>Refresh cache</button>
+            </div>
+          )}
+          <input ref={sessionFileInputRef} type="file" accept="application/json,.json" hidden onChange={(event) => importSessionJson(event.target.files?.[0])} />
         </div>
         <div className="mode-switch">
           <button className={gameMode === "side-scroller" ? "on" : ""} onClick={() => setGameMode("side-scroller")}><span className="dot" />Side-scroller</button>
@@ -3856,6 +4449,7 @@ export default function Home() {
           <span><b>next call</b>{costEstimate ? `~${formatCost(costEstimate.perImage)}` : "~$0.08"}</span>
         </div>
         <button className="btn ghost" onClick={() => setThemeOpen((open) => !open)}>Theme</button>
+        <button className="btn ghost" onClick={() => setSettingsOpen((open) => !open)}>Settings</button>
         <button className="btn ghost" onClick={() => setTweaksOpen((open) => !open)}>Tweaks</button>
         <button className="btn ghost" onClick={exportAllFrames}>Export <kbd>Cmd+E</kbd></button>
         <button className="btn primary" onClick={runPipeline} disabled={isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg}>
@@ -3968,6 +4562,52 @@ export default function Home() {
           {field("Layer 2", slider(customBgLayerOffsets[1], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [prev[0], value, prev[2]]), "px"))}
           {field("Layer 3", slider(customBgLayerOffsets[2], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [prev[0], prev[1], value]), "px"))}
           {field("Attack scale", slider(sideScrollerScales.attack, 0.5, 2.5, 0.05, (value) => setSideScrollerScales((prev) => ({ ...prev, attack: value })), "x"))}
+        </aside>
+      )}
+
+      {settingsOpen && (
+        <aside className="settings-panel">
+          <div className="tweaks-head"><b>Settings</b><button onClick={() => setSettingsOpen(false)}>x</button></div>
+          {field("Cache location", (
+            <div className="stacked-control">
+              <input className="studio-input" value={cacheDirInput} onChange={(event) => setCacheDirInput(event.target.value)} placeholder={cacheInfo?.dir || "generated-cache"} />
+              <div className="button-row">
+                <button className="btn" onClick={updateCacheDir}>Set cache dir</button>
+                <button className="btn ghost" onClick={openCacheDir}>Open cache</button>
+              </div>
+            </div>
+          ), cacheInfo?.dir)}
+          {field("Default save location", <input className="studio-input" value={defaultSaveLocation} onChange={(event) => setDefaultSaveLocation(event.target.value)} placeholder="Optional local note, e.g. P:\\project\\exports" />)}
+          {field("FAL API key", (
+            <textarea
+              className="studio-textarea compact"
+              value={falApiKeyNote}
+              onChange={(event) => setFalApiKeyNote(event.target.value)}
+              placeholder="Keep the real key in .env as FAL_KEY. A normal key runs generations; a fal admin key is required for account credit lookup."
+            />
+          ), "local note only")}
+          {field("Theme", (
+            <select className="studio-input" value={themeId} onChange={(event) => setThemeId(event.target.value as ThemeId)}>
+              {THEME_OPTIONS.map((theme) => <option key={theme.id} value={theme.id}>{theme.label}</option>)}
+            </select>
+          ))}
+          {checkbox(fontOverrideEnabled, setFontOverrideEnabled, "Override theme font")}
+          {field("Font", (
+            <select className="studio-input" value={fontId} onChange={(event) => setFontId(event.target.value as FontId)} disabled={!fontOverrideEnabled}>
+              {FONT_OPTIONS.map((font) => <option key={font.id} value={font.id}>{font.label}</option>)}
+            </select>
+          ))}
+          {field("Font size", slider(fontScale, 0.85, 1.35, 0.01, setFontScale, "x"))}
+          {field("Font color", <input className="studio-input" type="color" value={fontColor} onChange={(event) => setFontColor(event.target.value)} />)}
+        </aside>
+      )}
+
+      {helpOpen && (
+        <aside className="help-panel">
+          <div className="tweaks-head"><b>About ssgen</b><button onClick={() => setHelpOpen(false)}>x</button></div>
+          <p>ssgen creates character candidates, sprite sheets, cut-outs, frame slices, and sandbox playtests through fal-hosted image models.</p>
+          <p>Motion guidance is for animation mechanics, such as spider gait, creature locomotion, or floating movement. Style steering is for visual identity and art direction.</p>
+          <p>Generation estimates are learned from completed runs in this browser and update as you test more model, quality, and size combinations.</p>
         </aside>
       )}
 
