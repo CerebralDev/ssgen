@@ -81,6 +81,8 @@ interface LoadedSprite extends SandboxSprite {
 
 const VIEWPORT_WIDTH = 800;
 const VIEWPORT_HEIGHT = 600;
+const FALLBACK_WORLD_WIDTH = 1800;
+const FALLBACK_WORLD_HEIGHT = 1200;
 const MOVE_SPEED = 3;
 
 function directionFromVector(dx: number, dy: number, mode: "4-way" | "8-way"): IsoDirection {
@@ -161,8 +163,8 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
   const fpsRef = useRef(fps);
   fpsRef.current = fps;
   const stateRef = useRef({
-    worldX: VIEWPORT_WIDTH / 2,
-    worldY: VIEWPORT_HEIGHT / 2,
+    worldX: FALLBACK_WORLD_WIDTH / 2,
+    worldY: FALLBACK_WORLD_HEIGHT / 2,
     direction: "S" as IsoDirection,
     isWalking: false,
     isAttacking: false,
@@ -272,8 +274,8 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
 
     const mapImg = mapImageRef.current;
     const currentMapScale = mapScaleRef.current;
-    const mapW = (mapImg?.naturalWidth || VIEWPORT_WIDTH) * currentMapScale;
-    const mapH = (mapImg?.naturalHeight || VIEWPORT_HEIGHT) * currentMapScale;
+    const mapW = (mapImg?.naturalWidth || FALLBACK_WORLD_WIDTH) * currentMapScale;
+    const mapH = (mapImg?.naturalHeight || FALLBACK_WORLD_HEIGHT) * currentMapScale;
     state.worldX = Math.max(20, Math.min(mapW - 20, state.worldX));
     state.worldY = Math.max(20, Math.min(mapH - 20, state.worldY));
 
@@ -429,6 +431,8 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
     canvas.height = VIEWPORT_HEIGHT;
     canvas.style.display = "block";
     canvas.style.borderRadius = "8px";
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
     containerRef.current.appendChild(canvas);
     canvasRef.current = canvas;
     lastTimeRef.current = performance.now();
