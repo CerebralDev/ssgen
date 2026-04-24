@@ -25,13 +25,17 @@ Maintain the character's key features, colors, and identity while converting the
 
 export async function POST(request: NextRequest) {
   try {
-    const { prompt, imageUrl, imageModel, gptImageQuality, visualStyleId, customVisualStyle } = await request.json();
+    const { prompt, imageUrl, imageModel, gptImageQuality, visualStyleId, customVisualStyle, styleSteering } = await request.json();
     const model: ImageModel = imageModel === "gpt-image-2" ? "gpt-image-2" : "nano-banana-pro";
     const quality: GptImageQuality | undefined =
       gptImageQuality === "low" || gptImageQuality === "medium" || gptImageQuality === "high"
         ? gptImageQuality
         : undefined;
-    const stylePrompt = getVisualStylePrompt(visualStyleId, customVisualStyle);
+    const steeringPrompt =
+      typeof styleSteering === "string" && styleSteering.trim()
+        ? `\nStyle steering to apply to this candidate: ${styleSteering.trim()}`
+        : "";
+    const stylePrompt = `${getVisualStylePrompt(visualStyleId, customVisualStyle)}${steeringPrompt}`;
 
     // Image-to-image mode: convert uploaded image to the chosen style
     if (imageUrl) {

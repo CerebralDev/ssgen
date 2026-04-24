@@ -247,7 +247,7 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
     const movingDown = keysPressed.current.has("down");
     const movingLeft = keysPressed.current.has("left");
     const movingRight = keysPressed.current.has("right");
-    const canMove = !state.isAttacking && !state.isJumping;
+    const canMove = !state.isAttacking;
     const isMoving = canMove && (movingUp || movingDown || movingLeft || movingRight);
     let dx = 0;
     let dy = 0;
@@ -389,7 +389,12 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
       const contentCenterX = (bounds.x + bounds.width / 2) * scale;
       const contentCenterY = (bounds.y + bounds.height / 2) * scale;
       const drawX = screenX - contentCenterX;
-      const drawY = screenY - contentCenterY;
+      const jumpSprite = action === "jump" ? sprite : null;
+      const jumpProgress = jumpSprite?.images.length
+        ? Math.min(1, state.jumpFrameIndex / Math.max(1, jumpSprite.images.length - 1))
+        : 0;
+      const jumpLift = action === "jump" ? Math.sin(jumpProgress * Math.PI) * 34 : 0;
+      const drawY = screenY - contentCenterY - jumpLift;
 
       ctx.fillStyle = "rgba(0, 0, 0, 0.3)";
       ctx.beginPath();

@@ -370,6 +370,7 @@ export async function POST(request: NextRequest) {
       gptImageQuality,
       visualStyleId,
       customVisualStyle,
+      styleSteering,
     } = await request.json();
 
     if (!characterImageUrl) {
@@ -387,7 +388,11 @@ export async function POST(request: NextRequest) {
     const spriteType = (type as SpriteType) || "walk";
     const modelSpecificPrompt = model === "gpt-image-2" ? GPT_IMAGE_2_PROMPTS[spriteType] : undefined;
     const basePrompt = customPrompt || modelSpecificPrompt || PROMPTS[spriteType] || PROMPTS.walk;
-    const stylePrompt = getVisualStylePrompt(visualStyleId, customVisualStyle);
+    const steeringPrompt =
+      typeof styleSteering === "string" && styleSteering.trim()
+        ? `\nStyle steering to preserve from character generation: ${styleSteering.trim()}`
+        : "";
+    const stylePrompt = `${getVisualStylePrompt(visualStyleId, customVisualStyle)}${steeringPrompt}`;
     const styleAppliedPrompt = `${basePrompt}
 
 Visual style requirements: ${stylePrompt}
