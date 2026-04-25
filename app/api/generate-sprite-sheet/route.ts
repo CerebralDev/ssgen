@@ -1,11 +1,7 @@
-import { fal } from "@fal-ai/client";
 import { NextRequest, NextResponse } from "next/server";
-import { generateImage, ImageModel, AspectRatio, GptImageQuality } from "../../lib/generate-image";
-
-// Configure fal client with API key from environment
-fal.config({
-  credentials: process.env.FAL_KEY,
-});
+import { generateImage, GenerationSize, AspectRatio } from "../../lib/generate-image";
+import { GptImageQuality, normalizeProviderSelection } from "../../lib/provider-config";
+import { getVisualStylePrompt } from "../../lib/visual-styles";
 
 const WALK_SPRITE_PROMPT = `Create a 4-frame pixel art walk cycle sprite sheet of this character.
 
@@ -116,6 +112,54 @@ We see the character's RIGHT-facing side profile from a top-down 3/4 overhead an
 
 Use detailed 32-bit pixel art style with proper shading and highlights. Same character design in all frames. Character facing RIGHT.`;
 
+const WALK_DOWN_RIGHT_SPRITE_PROMPT = `Create a 4-frame pixel art walk cycle sprite sheet of this character walking DIAGONALLY DOWN-RIGHT (southeast, toward the camera and to the right) in a top-down isometric RPG perspective (3/4 overhead view, like a classic top-down RPG).
+
+Arrange the 4 frames in a 2x2 grid on white background. The character is facing southeast/down-right and walking diagonally down-right.
+
+Top row (frames 1-2):
+Frame 1 (top-left): Forward diagonal stride, one front leg/foot reaching down-right, arms swinging naturally
+Frame 2 (top-right): Feet close together, passing/transition pose
+
+Bottom row (frames 3-4):
+Frame 3 (bottom-left): Opposite diagonal stride, other leg/foot reaching down-right
+Frame 4 (bottom-right): Feet close together, passing/transition back
+
+We see the character from a front-right 3/4 top-down angle. Keep all frames at the same angle and only change the walk-cycle pose.
+
+Use detailed 32-bit pixel art style with proper shading and highlights. Same character design in all frames. Character facing DOWN-RIGHT.`;
+
+const WALK_UP_RIGHT_SPRITE_PROMPT = `Create a 4-frame pixel art walk cycle sprite sheet of this character walking DIAGONALLY UP-RIGHT (northeast, away from the camera and to the right) in a top-down isometric RPG perspective (3/4 overhead view, like a classic top-down RPG).
+
+Arrange the 4 frames in a 2x2 grid on white background. The character is facing northeast/up-right and walking diagonally up-right.
+
+Top row (frames 1-2):
+Frame 1 (top-left): Forward diagonal stride, one leg/foot reaching up-right, arms swinging naturally
+Frame 2 (top-right): Feet close together, passing/transition pose
+
+Bottom row (frames 3-4):
+Frame 3 (bottom-left): Opposite diagonal stride, other leg/foot reaching up-right
+Frame 4 (bottom-right): Feet close together, passing/transition back
+
+We see the character from a back-right 3/4 top-down angle. Keep all frames at the same angle and only change the walk-cycle pose.
+
+Use detailed 32-bit pixel art style with proper shading and highlights. Same character design in all frames. Character facing UP-RIGHT.`;
+
+const directionalJumpPrompt = (directionLabel: string, cameraLabel: string) => `Create a 4-frame pixel art jump animation sprite sheet of this character jumping while facing ${directionLabel} in a top-down isometric RPG perspective (3/4 overhead view, like a classic top-down RPG).
+
+Arrange the 4 frames in a 2x2 grid on white background. The character keeps facing ${directionLabel} through the whole jump.
+
+Top row (frames 1-2):
+Frame 1 (top-left): Crouch/anticipation, body compressed and ready to jump
+Frame 2 (top-right): Rising, body lifted from the ground, limbs raised naturally
+
+Bottom row (frames 3-4):
+Frame 3 (bottom-left): Apex/peak of jump, body at highest point
+Frame 4 (bottom-right): Landing, slight crouch to absorb impact
+
+Camera angle: ${cameraLabel}. Keep all frames at the same angle and only change the jump pose.
+
+Use detailed 32-bit pixel art style with proper shading and highlights. Same character design in all frames.`;
+
 // Isometric attack prompts
 const ATTACK_DOWN_SPRITE_PROMPT = `Create a 4-frame pixel art ATTACK animation sprite sheet of this character attacking DOWNWARD (toward the camera) in a top-down isometric RPG perspective (3/4 overhead view, like a classic top-down RPG).
 
@@ -169,6 +213,38 @@ IMPORTANT: Show the character's SIDE PROFILE facing RIGHT. Top-down 3/4 overhead
 
 Use detailed 32-bit pixel art style with proper shading and highlights. Same character design in all frames. Character facing RIGHT.`;
 
+const ATTACK_DOWN_RIGHT_SPRITE_PROMPT = `Create a 4-frame pixel art ATTACK animation sprite sheet of this character attacking DIAGONALLY DOWN-RIGHT (southeast, toward the camera and to the right) in a top-down isometric RPG perspective (3/4 overhead view, like a classic top-down RPG).
+
+I've also sent you a reference of the same character's front-facing attack when available. Use the same attack type, weapon, and visual effects, but show it from a front-right diagonal angle.
+
+Arrange the 4 frames in a 2x2 grid on white background. The character faces DOWN-RIGHT and performs the attack diagonally down-right.
+
+Top row (frames 1-2):
+Frame 1 (top-left): Wind-up/anticipation
+Frame 2 (top-right): Attack in motion
+
+Bottom row (frames 3-4):
+Frame 3 (bottom-left): Impact/peak
+Frame 4 (bottom-right): Recovery
+
+Use detailed 32-bit pixel art style with proper shading and highlights. Same character design in all frames. Character facing DOWN-RIGHT.`;
+
+const ATTACK_UP_RIGHT_SPRITE_PROMPT = `Create a 4-frame pixel art ATTACK animation sprite sheet of this character attacking DIAGONALLY UP-RIGHT (northeast, away from the camera and to the right) in a top-down isometric RPG perspective (3/4 overhead view, like a classic top-down RPG).
+
+I've also sent you a reference of the same character's front-facing attack when available. Use the same attack type, weapon, and visual effects, but show it from a back-right diagonal angle.
+
+Arrange the 4 frames in a 2x2 grid on white background. The character faces UP-RIGHT and performs the attack diagonally up-right.
+
+Top row (frames 1-2):
+Frame 1 (top-left): Wind-up/anticipation
+Frame 2 (top-right): Attack in motion
+
+Bottom row (frames 3-4):
+Frame 3 (bottom-left): Impact/peak
+Frame 4 (bottom-right): Recovery
+
+Use detailed 32-bit pixel art style with proper shading and highlights. Same character design in all frames. Character facing UP-RIGHT.`;
+
 const IDLE_ISO_SPRITE_PROMPT = `Create a 4-frame pixel art idle/breathing animation sprite sheet of this character in a top-down isometric RPG perspective (3/4 overhead view, like a classic top-down RPG).
 
 Arrange the 4 frames in a 2x2 grid on white background. The character is FACING TOWARD THE CAMERA (south/down) and standing still with a subtle idle animation.
@@ -185,7 +261,27 @@ Keep movements SUBTLE - this is a gentle breathing/idle loop, not dramatic motio
 
 Use detailed 32-bit pixel art style with proper shading and highlights. Same character design in all frames.`;
 
-type SpriteType = "walk" | "jump" | "attack" | "idle" | "walk-down" | "walk-up" | "walk-side" | "attack-down" | "attack-up" | "attack-side" | "idle-iso";
+type SpriteType =
+  | "walk"
+  | "jump"
+  | "attack"
+  | "idle"
+  | "walk-down"
+  | "walk-up"
+  | "walk-side"
+  | "walk-down-right"
+  | "walk-up-right"
+  | "jump-down"
+  | "jump-up"
+  | "jump-side"
+  | "jump-down-right"
+  | "jump-up-right"
+  | "attack-down"
+  | "attack-up"
+  | "attack-side"
+  | "attack-down-right"
+  | "attack-up-right"
+  | "idle-iso";
 
 const PROMPTS: Record<SpriteType, string> = {
   walk: WALK_SPRITE_PROMPT,
@@ -195,9 +291,18 @@ const PROMPTS: Record<SpriteType, string> = {
   "walk-down": WALK_DOWN_SPRITE_PROMPT,
   "walk-up": WALK_UP_SPRITE_PROMPT,
   "walk-side": WALK_SIDE_SPRITE_PROMPT,
+  "walk-down-right": WALK_DOWN_RIGHT_SPRITE_PROMPT,
+  "walk-up-right": WALK_UP_RIGHT_SPRITE_PROMPT,
+  "jump-down": directionalJumpPrompt("DOWN/SOUTH toward the viewer", "front-facing top-down 3/4 view"),
+  "jump-up": directionalJumpPrompt("UP/NORTH away from the viewer", "back-facing top-down 3/4 view"),
+  "jump-side": directionalJumpPrompt("RIGHT/EAST", "right side-profile top-down 3/4 view"),
+  "jump-down-right": directionalJumpPrompt("DOWN-RIGHT/SOUTHEAST", "front-right diagonal top-down 3/4 view"),
+  "jump-up-right": directionalJumpPrompt("UP-RIGHT/NORTHEAST", "back-right diagonal top-down 3/4 view"),
   "attack-down": ATTACK_DOWN_SPRITE_PROMPT,
   "attack-up": ATTACK_UP_SPRITE_PROMPT,
   "attack-side": ATTACK_SIDE_SPRITE_PROMPT,
+  "attack-down-right": ATTACK_DOWN_RIGHT_SPRITE_PROMPT,
+  "attack-up-right": ATTACK_UP_RIGHT_SPRITE_PROMPT,
   "idle-iso": IDLE_ISO_SPRITE_PROMPT,
 };
 
@@ -232,15 +337,88 @@ const ASPECT_RATIOS: Record<SpriteType, AspectRatio> = {
   "walk-down": "1:1",
   "walk-up": "1:1",
   "walk-side": "1:1",
+  "walk-down-right": "1:1",
+  "walk-up-right": "1:1",
+  "jump-down": "1:1",
+  "jump-up": "1:1",
+  "jump-side": "1:1",
+  "jump-down-right": "1:1",
+  "jump-up-right": "1:1",
   "attack-down": "9:16",
   "attack-up": "9:16",
   "attack-side": "16:9",
+  "attack-down-right": "1:1",
+  "attack-up-right": "1:1",
   "idle-iso": "1:1",
 };
 
+const VALID_GENERATION_SIZES = ["512", "768", "1024", "standard", "large"] as const;
+
+function parseGenerationSize(value: unknown): GenerationSize | undefined {
+  if (typeof value !== "string") return undefined;
+  return VALID_GENERATION_SIZES.includes(value as GenerationSize) ? (value as GenerationSize) : undefined;
+}
+
+function normalizeImageUrlList(values: Array<string | string[] | undefined>): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+
+  for (const value of values) {
+    if (!value) continue;
+    if (Array.isArray(value)) {
+      value.forEach((entry) => {
+        if (typeof entry === "string") {
+          const trimmed = entry.trim();
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            urls.push(trimmed);
+          }
+        }
+      });
+      continue;
+    }
+
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    urls.push(trimmed);
+  }
+
+  return urls;
+}
+
+function mergeSteering(stylePrompt: string, steeringText: unknown): string {
+  const styleSteering =
+    typeof steeringText === "string" && steeringText.trim()
+      ? steeringText.trim()
+      : "";
+  if (!styleSteering) return stylePrompt;
+  return `${stylePrompt}\n\nStyle steering (separate control): ${styleSteering}`;
+}
+
 export async function POST(request: NextRequest) {
   try {
-    const { characterImageUrl, type = "walk", customPrompt, referenceImageUrls, imageModel, gptImageQuality } = await request.json();
+    const {
+      characterImageUrl,
+      type = "walk",
+      customPrompt,
+      promptEnhancement,
+      attackPromptModifier,
+      motionGuidance,
+      referenceImageUrls,
+      generationSize: rawGenerationSize,
+      provider: rawProvider,
+      imageProvider,
+      imageModel,
+      model: rawModel,
+      gptImageQuality,
+      visualStyleId,
+      customVisualStyle,
+      styleSteering,
+      styleReferenceImageUrl,
+      styleReferenceImageUrls,
+      motionGuidanceEnabled,
+    } = await request.json();
 
     if (!characterImageUrl) {
       return NextResponse.json(
@@ -249,24 +427,69 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const model: ImageModel = imageModel === "gpt-image-2" ? "gpt-image-2" : "nano-banana-pro";
+    const { provider, model } = normalizeProviderSelection({
+      provider: rawProvider,
+      imageProvider,
+      imageModel,
+      model: rawModel,
+    });
     const quality: GptImageQuality | undefined =
       gptImageQuality === "low" || gptImageQuality === "medium" || gptImageQuality === "high"
         ? gptImageQuality
         : undefined;
     const spriteType = (type as SpriteType) || "walk";
     const modelSpecificPrompt = model === "gpt-image-2" ? GPT_IMAGE_2_PROMPTS[spriteType] : undefined;
-    const prompt = customPrompt || modelSpecificPrompt || PROMPTS[spriteType] || PROMPTS.walk;
+    const basePrompt = customPrompt || modelSpecificPrompt || PROMPTS[spriteType] || PROMPTS.walk;
+    const stylePrompt = mergeSteering(getVisualStylePrompt(visualStyleId, customVisualStyle), styleSteering);
+    const generationSize = parseGenerationSize(rawGenerationSize);
+    const styleAppliedPrompt = `${basePrompt}
+
+Visual style requirements: ${stylePrompt}
+If any earlier wording conflicts with this selected visual style, the selected visual style wins. Keep all frames in this same style.`;
+
+    const explicitMotionGuideOverride = typeof motionGuidanceEnabled === "boolean" ? motionGuidanceEnabled : undefined;
+    const motionGuideText = typeof motionGuidance === "string" && motionGuidance.trim()
+      ? motionGuidance.trim()
+      : "";
+    const legacyMotionText = typeof promptEnhancement === "string" && promptEnhancement.trim()
+      ? promptEnhancement.trim()
+      : "";
+    const motionGuidanceText = explicitMotionGuideOverride === false
+      ? ""
+      : motionGuideText || legacyMotionText;
+    const movementGuidance = motionGuidanceText
+      ? `\n\nMotion guidance to apply across all frames: ${motionGuidanceText}`
+      : "";
+
+    const attackGuidance =
+      spriteType.startsWith("attack") &&
+      attackPromptModifier &&
+      typeof attackPromptModifier === "string" &&
+      attackPromptModifier.trim()
+        ? `\n\nAttack-specific guidance: Make the attack read clearly as ${attackPromptModifier.trim()}. Keep that attack idea consistent across all 4 frames and preserve the character's design.`
+        : "";
+    const prompt = `${styleAppliedPrompt}${movementGuidance}${attackGuidance}`;
     const aspectRatio = ASPECT_RATIOS[spriteType] || ASPECT_RATIOS.walk;
 
     // Build image_urls: character image + any reference images (e.g. attack-down for consistency)
-    const imageUrls = [characterImageUrl, ...(referenceImageUrls || [])];
+    const styleReferenceInputs = normalizeImageUrlList([
+      typeof styleReferenceImageUrl === "string" ? styleReferenceImageUrl : undefined,
+      Array.isArray(styleReferenceImageUrls) ? styleReferenceImageUrls : undefined,
+    ]);
+    const imageUrls = normalizeImageUrlList([
+      characterImageUrl,
+      referenceImageUrls,
+      styleReferenceInputs,
+    ]);
 
+    const startedAt = Date.now();
     const image = await generateImage({
+      provider,
       model,
       prompt,
       imageUrls,
       aspectRatio,
+      generationSize,
       gptImageQuality: quality,
     });
 
@@ -275,12 +498,21 @@ export async function POST(request: NextRequest) {
       width: image.width,
       height: image.height,
       type: spriteType,
+      elapsedMs: Date.now() - startedAt,
     });
   } catch (error) {
     console.error("Error generating sprite sheet:", error);
+    if (error && typeof error === "object" && "body" in error) {
+      console.error("Sprite sheet error body:", JSON.stringify((error as { body: unknown }).body, null, 2));
+    }
+    const message =
+      error instanceof Error && error.message
+        ? error.message
+        : "Failed to generate sprite sheet";
+    const status = /API key|not configured|required/i.test(message) ? 400 : 500;
     return NextResponse.json(
-      { error: "Failed to generate sprite sheet" },
-      { status: 500 }
+      { error: message },
+      { status }
     );
   }
 }

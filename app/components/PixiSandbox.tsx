@@ -16,6 +16,26 @@ interface Frame {
   contentBounds: BoundingBox;
 }
 
+interface CharacterShadowSettings {
+  width: number;
+  height: number;
+  scale: number;
+  offsetX: number;
+  opacity: number;
+  offsetY: number;
+}
+
+interface LightingSettings {
+  enabled: boolean;
+  color: string;
+  intensity: number;
+}
+
+interface BackgroundToneSettings {
+  color: string;
+  opacity: number;
+}
+
 interface CustomBackgroundLayers {
   layer1Url: string | null;
   layer2Url: string | null;
@@ -36,6 +56,28 @@ export const DEFAULT_SIDE_SCROLLER_SCALES: SideScrollerScales = {
   idle: 1,
 };
 
+const DEFAULT_SANDBOX_PLAYER_SCALE = 1;
+
+const DEFAULT_SHADOW_SETTINGS: CharacterShadowSettings = {
+  width: 0.33,
+  height: 6,
+  scale: 1,
+  offsetX: 0,
+  opacity: 0.35,
+  offsetY: 2,
+};
+
+const DEFAULT_LIGHTING_SETTINGS: LightingSettings = {
+  enabled: true,
+  color: "#000000",
+  intensity: 0.35,
+};
+
+const DEFAULT_BACKGROUND_TONE_SETTINGS: BackgroundToneSettings = {
+  color: "rgba(255, 255, 255, 0)",
+  opacity: 0,
+};
+
 export type CustomBgLayerOffsets = [number, number, number];
 
 export const DEFAULT_CUSTOM_BG_LAYER_OFFSETS: CustomBgLayerOffsets = [0, 0, 0];
@@ -47,7 +89,14 @@ interface PixiSandboxProps {
   idleFrames: Frame[];
   fps: number;
   customBackgroundLayers?: CustomBackgroundLayers;
+  customBackgroundUrl?: string | null;
   spriteScales?: SideScrollerScales;
+  sandboxPlayerScale?: number;
+  shadowSettings?: Partial<CharacterShadowSettings>;
+  backgroundImageEnabled?: boolean;
+  backgroundColor?: string;
+  backgroundTone?: Partial<BackgroundToneSettings>;
+  lightingSettings?: Partial<LightingSettings>;
   /** Per-layer vertical offset in pixels for custom AI-generated backgrounds. */
   customBgLayerOffsets?: CustomBgLayerOffsets;
 }
@@ -67,14 +116,55 @@ const CUSTOM_PARALLAX_SPEEDS = [0, 0.3, 0.6];
 // Jump physics constants
 const JUMP_VELOCITY = -12;
 const GRAVITY = 0.6;
+const DEAD_ZONE_LEFT = 0.36;
+const DEAD_ZONE_RIGHT = 0.64;
+const CAMERA_DAMPING = 1;
 
-export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idleFrames, fps, customBackgroundLayers, spriteScales, customBgLayerOffsets }: PixiSandboxProps) {
+export default function PixiSandbox({
+  walkFrames,
+  jumpFrames,
+  attackFrames,
+  idleFrames,
+  fps,
+  customBackgroundLayers,
+  customBackgroundUrl,
+  spriteScales,
+  sandboxPlayerScale,
+  shadowSettings,
+  backgroundImageEnabled = true,
+  backgroundColor = "#1a1a2e",
+  backgroundTone,
+  lightingSettings,
+  customBgLayerOffsets,
+}: PixiSandboxProps) {
   const scales = spriteScales ?? DEFAULT_SIDE_SCROLLER_SCALES;
   const scalesRef = useRef(scales);
   scalesRef.current = scales;
+  const playerScale = useRef(DEFAULT_SANDBOX_PLAYER_SCALE);
+  playerScale.current = Math.max(0.1, sandboxPlayerScale ?? DEFAULT_SANDBOX_PLAYER_SCALE);
+  const shadowSettingsRef = useRef(DEFAULT_SHADOW_SETTINGS);
+  shadowSettingsRef.current = {
+    ...DEFAULT_SHADOW_SETTINGS,
+    ...shadowSettings,
+  };
+  const lightingRef = useRef(DEFAULT_LIGHTING_SETTINGS);
+  lightingRef.current = {
+    ...DEFAULT_LIGHTING_SETTINGS,
+    ...lightingSettings,
+  };
+  const backgroundToneRef = useRef(DEFAULT_BACKGROUND_TONE_SETTINGS);
+  backgroundToneRef.current = {
+    ...DEFAULT_BACKGROUND_TONE_SETTINGS,
+    ...backgroundTone,
+  };
   const bgOffsets = customBgLayerOffsets ?? DEFAULT_CUSTOM_BG_LAYER_OFFSETS;
   const bgOffsetsRef = useRef(bgOffsets);
   bgOffsetsRef.current = bgOffsets;
+  const backgroundColorRef = useRef(backgroundColor);
+  backgroundColorRef.current = backgroundColor;
+  const customBgUrl = customBackgroundUrl ?? null;
+  const singleBgUrlRef = useRef(customBgUrl);
+  singleBgUrlRef.current = customBgUrl;
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const characterState = useRef({
@@ -107,9 +197,12 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
   const idleFrameDataRef = useRef<Frame[]>([]);
   const bgLayersRef = useRef<HTMLImageElement[]>([]);
   const bgLoadedRef = useRef(false);
+  const backgroundImageEnabledRef = useRef(backgroundImageEnabled);
   // Custom background layers
   const customBgLayersRef = useRef<HTMLImageElement[]>([]);
   const customBgLoadedRef = useRef(false);
+  const singleBgRef = useRef<HTMLImageElement | null>(null);
+  const singleBgLoadedRef = useRef(false);
   const cameraX = useRef(0);
   const timeRef = useRef(0);
   const lastTimeRef = useRef(performance.now());
@@ -117,6 +210,7 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
 
   // Sync fpsRef immediately during render (not in useEffect which runs async)
   fpsRef.current = fps;
+  backgroundImageEnabledRef.current = backgroundImageEnabled;
 
   const WORLD_WIDTH = 800;
   const WORLD_HEIGHT = 400;
@@ -198,6 +292,36 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
 
     loadCustomLayers();
   }, [customBackgroundLayers]);
+
+  // Load optional single custom background image
+  useEffect(() => {
+    if (!customBgUrl) {
+      singleBgLoadedRef.current = false;
+      singleBgRef.current = null;
+      return;
+    }
+
+    const loadSingleBackground = async () => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+
+      await new Promise<void>((resolve) => {
+        img.onload = () => resolve();
+        img.onerror = () => {
+          console.log(`Custom background failed to load: ${customBgUrl}`);
+          resolve();
+        };
+        img.src = customBgUrl;
+      });
+
+      if (singleBgUrlRef.current === customBgUrl) {
+        singleBgRef.current = img.complete && img.naturalWidth > 0 ? img : null;
+        singleBgLoadedRef.current = img.complete && img.naturalWidth > 0;
+      }
+    };
+
+    loadSingleBackground();
+  }, [customBgUrl]);
 
   // Load walk sprite frames
   useEffect(() => {
@@ -320,16 +444,29 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
       if (keysPressed.current.has("right")) {
         state.direction = "right";
         state.x += moveAmount;
-        cameraX.current += moveAmount;
       }
       if (keysPressed.current.has("left")) {
         state.direction = "left";
         state.x -= moveAmount;
-        cameraX.current -= moveAmount;
       }
     }
 
-    state.x = Math.max(50, Math.min(WORLD_WIDTH - 50, state.x));
+    const leftDeadZone = WORLD_WIDTH * DEAD_ZONE_LEFT;
+    const rightDeadZone = WORLD_WIDTH * DEAD_ZONE_RIGHT;
+    const projectedScreenX = state.x - cameraX.current;
+
+    if (projectedScreenX > rightDeadZone) {
+      cameraX.current += (projectedScreenX - rightDeadZone) * CAMERA_DAMPING;
+    } else if (projectedScreenX < leftDeadZone) {
+      cameraX.current += (projectedScreenX - leftDeadZone) * CAMERA_DAMPING;
+    }
+
+    if (cameraX.current < 0) {
+      cameraX.current = 0;
+    }
+    if (state.x < 0) {
+      state.x = 0;
+    }
 
     // Jump physics - normalized for frame-rate independence
     // Physics constants were tuned for 60 FPS, so we scale by deltaTime * 60
@@ -348,10 +485,28 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
     }
 
     // Draw background layers with parallax
-    const useCustomBg = customBgLoadedRef.current && customBgLayersRef.current.length > 0;
+    const imagesEnabled = backgroundImageEnabledRef.current;
+    const useSingleCustomBg = imagesEnabled && singleBgLoadedRef.current && singleBgRef.current !== null;
+    const useCustomBg = imagesEnabled && !useSingleCustomBg && customBgLoadedRef.current && customBgLayersRef.current.length > 0;
     const customBgLayers = customBgLayersRef.current;
 
-    if (useCustomBg) {
+    if (!imagesEnabled) {
+      ctx.fillStyle = backgroundColorRef.current;
+      ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+    } else if (useSingleCustomBg) {
+      const layer = singleBgRef.current!;
+      const scale = WORLD_HEIGHT / layer.naturalHeight;
+      const scaledWidth = layer.naturalWidth * scale;
+      const singleBgOffset = (cameraX.current * 0.2) % scaledWidth;
+      let startX = -(singleBgOffset % scaledWidth);
+      if (startX > 0) {
+        startX -= scaledWidth;
+      }
+
+      for (let x = startX; x < WORLD_WIDTH; x += scaledWidth) {
+        ctx.drawImage(layer, x, 0, scaledWidth, WORLD_HEIGHT);
+      }
+    } else if (useCustomBg) {
       // Render custom AI-generated background layers (no tiling - single wide image)
       // First, calculate the global max camera position based on the fastest layer
       // This ensures all layers stop scrolling together, maintaining parallax consistency
@@ -411,7 +566,7 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
         }
       });
     } else {
-      ctx.fillStyle = "#1a1a2e";
+      ctx.fillStyle = backgroundColorRef.current;
       ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
       ctx.fillStyle = "#ffffff";
       ctx.font = "20px Arial";
@@ -508,75 +663,93 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
 
     // Draw character
     if (currentImg && currentFrameData) {
+      const screenX = state.x - cameraX.current;
       const targetContentHeight = 80; // Target height for the actual character content
-      
-      // Get reference content height from first walk frame
+
+      // Get reference content bounds from a walk pose for stable feet anchoring.
       const referenceFrameData = walkFrameData.length > 0 ? walkFrameData[0] : currentFrameData;
       const referenceContentHeight = referenceFrameData.contentBounds.height;
-      
+
       // Scale based on actual character content, not frame dimensions
       const baseScale = targetContentHeight / referenceContentHeight;
-      
+      const scale = baseScale * playerScale.current * (
+        // Per-sprite scale multiplier (user-adjustable in the sandbox UI)
+        state.isAttacking && attackImages.length > 0
+          ? scalesRef.current.attack
+          : state.isJumping && jumpImages.length > 0
+          ? scalesRef.current.jump
+          : state.isWalking && !state.isJumping && !state.isAttacking && walkImages.length > 0
+          ? scalesRef.current.walk
+          : scalesRef.current.idle
+      );
+
       // Per-sprite scale multiplier (user-adjustable in the sandbox UI)
-      const isAttackFrame = state.isAttacking && attackImages.length > 0;
-      const isJumpFrame = state.isJumping && jumpImages.length > 0;
-      const isWalkFrame = state.isWalking && !state.isJumping && !state.isAttacking && walkImages.length > 0;
-      const multiplier = isAttackFrame
-        ? scalesRef.current.attack
-        : isJumpFrame
-        ? scalesRef.current.jump
-        : isWalkFrame
-        ? scalesRef.current.walk
-        : scalesRef.current.idle;
-      const scale = baseScale * multiplier;
-      
       const drawWidth = currentImg.width * scale;
       const drawHeight = currentImg.height * scale;
-      
-      // Calculate where the character's feet are within the current frame
+
       const contentBounds = currentFrameData.contentBounds;
-      const feetY = (contentBounds.y + contentBounds.height) * scale; // Bottom of content in scaled coordinates
+      const referenceFeetX = (referenceFrameData.contentBounds.x + referenceFrameData.contentBounds.width / 2) * scale;
+      const referenceFeetY = (referenceFrameData.contentBounds.y + referenceFrameData.contentBounds.height) * scale;
       
       // Only add bob when walking on ground
       // timeRef is now in seconds, so multiply by 18 (was 0.3 * 60fps) for same visual speed
       const bob = state.isWalking && !state.isJumping && !state.isAttacking ? Math.sin(timeRef.current * 18) * 2 : 0;
       
-      // Position so feet are at GROUND_Y
-      // drawY is top-left of the sprite, so: drawY + feetY = GROUND_Y
-      const drawY = GROUND_Y - feetY + bob + state.y;
-      
-      // Center horizontally based on content center, not frame center
-      const contentCenterX = (contentBounds.x + contentBounds.width / 2) * scale;
-      const drawX = state.x - contentCenterX;
+      // Position so feet are at GROUND_Y while using the reference walk feet point as anchor.
+      const drawY = GROUND_Y - referenceFeetY + bob + state.y;
+      const drawX = screenX - referenceFeetX;
 
       // Shadow
       const shadowScale = Math.max(0.3, 1 + state.y / 100);
-      ctx.fillStyle = `rgba(0, 0, 0, ${0.4 * shadowScale})`;
+      const currentShadow = shadowSettingsRef.current;
+      const shadowWidth = (currentShadow.width * contentBounds.width * scale) * shadowScale * currentShadow.scale;
+      const shadowHeight = currentShadow.height * shadowScale * currentShadow.scale;
+      const shadowOpacity = Math.min(1, Math.max(0, currentShadow.opacity * shadowScale));
+      ctx.fillStyle = `rgba(0, 0, 0, ${shadowOpacity})`;
       ctx.beginPath();
-      ctx.ellipse(state.x, GROUND_Y + 2, (contentBounds.width * scale / 3) * shadowScale, 6 * shadowScale, 0, 0, Math.PI * 2);
+      ctx.ellipse(screenX + currentShadow.offsetX, GROUND_Y + currentShadow.offsetY, shadowWidth, shadowHeight, 0, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.save();
       if (state.direction === "left") {
         // Flip horizontally around the character's center
-        ctx.translate(state.x * 2, 0);
+        ctx.translate(screenX * 2, 0);
         ctx.scale(-1, 1);
-        ctx.drawImage(currentImg, state.x - contentCenterX, drawY, drawWidth, drawHeight);
+        ctx.drawImage(currentImg, drawX, drawY, drawWidth, drawHeight);
       } else {
         ctx.drawImage(currentImg, drawX, drawY, drawWidth, drawHeight);
       }
       ctx.restore();
     }
 
-    // Vignette
-    const vignette = ctx.createRadialGradient(
-      WORLD_WIDTH / 2, WORLD_HEIGHT / 2, WORLD_HEIGHT * 0.4,
-      WORLD_WIDTH / 2, WORLD_HEIGHT / 2, WORLD_HEIGHT
-    );
-    vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
-    vignette.addColorStop(1, "rgba(0, 0, 0, 0.35)");
-    ctx.fillStyle = vignette;
-    ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+    const tone = backgroundToneRef.current;
+    if (tone.opacity > 0) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, Math.max(0, tone.opacity));
+      ctx.fillStyle = tone.color;
+      ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+      ctx.restore();
+    }
+
+    // Vignette / lighting overlay
+    if (lightingRef.current.enabled) {
+      const lighting = lightingRef.current;
+      const vignette = ctx.createRadialGradient(
+        WORLD_WIDTH / 2,
+        WORLD_HEIGHT / 2,
+        WORLD_HEIGHT * 0.4,
+        WORLD_WIDTH / 2,
+        WORLD_HEIGHT / 2,
+        WORLD_HEIGHT
+      );
+      vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
+      vignette.addColorStop(1, lighting.color === "rgba(0, 0, 0, 0)" ? "rgba(0, 0, 0, 0)" : lighting.color);
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, Math.max(0, lighting.intensity));
+      ctx.fillStyle = vignette;
+      ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+      ctx.restore();
+    }
 
     animationRef.current = requestAnimationFrame(gameLoop);
   }, []);
@@ -592,6 +765,7 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
     canvas.height = WORLD_HEIGHT;
     canvas.style.display = "block";
     canvas.style.borderRadius = "8px";
+    canvas.style.objectFit = "contain";
     containerRef.current.appendChild(canvas);
     canvasRef.current = canvas;
 
@@ -605,7 +779,13 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
 
     animationRef.current = requestAnimationFrame(gameLoop);
 
+    const isEditableTarget = (target: EventTarget | null) => {
+      const element = target as HTMLElement | null;
+      return Boolean(element?.closest("input, textarea, select, [contenteditable='true']"));
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
+      const gameplayKey = [" ", "Spacebar", "w", "W", "ArrowUp", "a", "A", "ArrowLeft", "d", "D", "ArrowRight", "j", "J", "k", "K"].includes(e.key);
+      if (gameplayKey && !isEditableTarget(e.target)) e.preventDefault();
       if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") {
         keysPressed.current.add("right");
       }
@@ -613,7 +793,7 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
         keysPressed.current.add("left");
       }
       // Jump on W or Up arrow - only if on ground and not attacking
-      if ((e.key === "w" || e.key === "W" || e.key === "ArrowUp") && !characterState.current.isJumping && !characterState.current.isAttacking) {
+      if ((e.key === " " || e.key === "Spacebar" || e.key === "w" || e.key === "W" || e.key === "ArrowUp" || e.key === "k" || e.key === "K") && !characterState.current.isJumping && !characterState.current.isAttacking) {
         characterState.current.isJumping = true;
         characterState.current.velocityY = JUMP_VELOCITY;
         characterState.current.jumpFrameIndex = 0;
@@ -628,6 +808,8 @@ export default function PixiSandbox({ walkFrames, jumpFrames, attackFrames, idle
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
+      const gameplayKey = [" ", "Spacebar", "w", "W", "ArrowUp", "a", "A", "ArrowLeft", "d", "D", "ArrowRight", "j", "J", "k", "K"].includes(e.key);
+      if (gameplayKey && !isEditableTarget(e.target)) e.preventDefault();
       if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") {
         keysPressed.current.delete("right");
       }
