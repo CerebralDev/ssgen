@@ -101,7 +101,7 @@ type IsoMovementMode = "4-way" | "8-way";
 type IsoAction = "walk" | "jump" | "attack" | "idle";
 type IsoDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
 type StyleViewMode = "list" | "tiles";
-type ThemeId = "phosphor" | "amber" | "cyan" | "graphite" | "noir" | "contrast";
+type ThemeId = "phosphor" | "amber" | "cyan" | "graphite" | "noir" | "contrast" | "blind-me" | "paper-dawn";
 type FontId = "geist" | "inter" | "ibm-plex" | "space-grotesk" | "outfit" | "work-sans" | "manrope" | "jetbrains" | "roboto-mono" | "system";
 type BudgetSource = "manual" | "fal" | "openai";
 type PipelineLogLevel = "info" | "success" | "warn" | "error";
@@ -109,6 +109,7 @@ type PipelineStatus = "idle" | "running" | "complete" | "error";
 type SpriteGenerationRunKind = "initial" | "regen" | "resume";
 type SandboxViewportPreset = "fit" | "square" | "landscape" | "wide" | "portrait-768" | "landscape-1024" | "custom";
 type SandboxBackgroundMode = "default" | "custom";
+type SettingsTab = "filepaths" | "preferences" | "models" | "flow";
 
 interface BoundingBox {
   x: number;
@@ -406,6 +407,8 @@ const THEME_OPTIONS: Array<{ id: ThemeId; label: string; defaultFont: FontId }> 
   { id: "graphite", label: "Graphite", defaultFont: "inter" },
   { id: "noir", label: "Warm Noir", defaultFont: "manrope" },
   { id: "contrast", label: "High Contrast", defaultFont: "jetbrains" },
+  { id: "blind-me", label: "Blind Me", defaultFont: "work-sans" },
+  { id: "paper-dawn", label: "Paper Dawn", defaultFont: "outfit" },
 ];
 
 const FONT_OPTIONS: Array<{ id: FontId; label: string }> = [
@@ -761,7 +764,6 @@ export default function Home() {
     sheet: true,
     session: true,
   });
-  const [tweaksOpen, setTweaksOpen] = useState(false);
   const [themeOpen, setThemeOpen] = useState(false);
   const [cursorCoords, setCursorCoords] = useState({ x: 0, y: 0 });
   const [stageLoaded, setStageLoaded] = useState(false);
@@ -774,6 +776,7 @@ export default function Home() {
   const [mutedFontColor, setMutedFontColor] = useState("#9aa3a0");
   const [mainMenuOpen, setMainMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("filepaths");
   const [helpOpen, setHelpOpen] = useState(false);
 
   // Game mode: side-scroller or isometric
@@ -987,6 +990,7 @@ export default function Home() {
   // Step 5: Animation preview
   const [currentFrameIndex, setCurrentFrameIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [previewAutoplay, setPreviewAutoplay] = useState(false);
   const [fps, setFps] = useState(8);
   const [direction, setDirection] = useState<"right" | "left">("right");
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -1476,6 +1480,10 @@ export default function Home() {
 
     return () => clearInterval(interval);
   }, [isPlaying, fps, walkExtractedFrames.length]);
+
+  useEffect(() => {
+    if (previewAutoplay) setIsPlaying(true);
+  }, [previewAutoplay, activeSheet, selectedIsoSpriteId]);
 
   // Draw current frame on canvas (uses walk frames for preview)
   useEffect(() => {
@@ -1981,6 +1989,7 @@ export default function Home() {
 
   const openSettings = () => {
     setSettingsSnapshot(snapshotSettings());
+    setSettingsTab("filepaths");
     setSettingsOpen(true);
   };
 
@@ -2006,6 +2015,17 @@ export default function Home() {
   const saveAndCloseSettings = () => {
     setSettingsSnapshot(null);
     setSettingsOpen(false);
+  };
+
+  const applyTheme = (nextTheme: ThemeId) => {
+    setThemeId(nextTheme);
+    if (nextTheme === "blind-me" || nextTheme === "paper-dawn") {
+      setPrimaryFontColor("#17202a");
+      setMutedFontColor("#5d6672");
+    } else {
+      setPrimaryFontColor("#f3f6ef");
+      setMutedFontColor("#9aa3a0");
+    }
   };
 
   const saveProviderKey = async (provider: ProviderId) => {
@@ -4448,7 +4468,7 @@ export default function Home() {
     return "pending";
   };
   const renderSheetActionIcon = (item: (typeof sheetPreviewItems)[number]) => {
-    if (item.action === "jump") return <ArrowUp size={14} />;
+    if (item.action === "jump") return <RotateCcw size={14} />;
     if (item.action === "attack") return <Sparkles size={14} />;
     if (item.action === "idle") return <span className="sheet-idle-icon">I</span>;
     const directionIcon = {
@@ -4463,6 +4483,24 @@ export default function Home() {
     }[item.direction as IsoDirection] || ArrowRight;
     const DirectionIcon = directionIcon;
     return <DirectionIcon size={14} />;
+  };
+  const sheetActionClass = (action: string) => action === "jump" ? "jump" : action === "attack" ? "attack" : action === "idle" ? "idle" : "walk";
+  const renderIsoSheetTab = (sprite: (typeof sheetPreviewItems)[number], compact = false) => {
+    const sheet = sheetActionClass(sprite.action);
+    const ready = Boolean(sprite.url);
+    const status = getPreviewStatus(sprite, sprite.bgRemovedUrl || sprite.url);
+    return (
+      <button
+        key={sprite.id}
+        className={`sheet-tab action-${sheet} ${compact ? "compact" : ""} ${selectedIsoSpriteId === sprite.id ? "on" : ""} ${ready ? "ready" : ""} ${selectedGenerationIds.includes(sprite.id) ? "regen-selected" : ""}`}
+        onClick={() => selectSheetPreviewItem(sprite)}
+        title={`${sprite.label} . ${status}`}
+      >
+        <span className="sheet-tab-icon">{renderSheetActionIcon(sprite)}</span>
+        <span className="sheet-tab-label">{sprite.direction}</span>
+        <span className="num">{status}</span>
+      </button>
+    );
   };
   const requiredSheetCount = gameMode === "isometric" ? Math.max(1, isoSpriteSpecs.length) : sideSheetOrder.length;
   const readySheetCount = gameMode === "isometric"
@@ -4956,25 +4994,29 @@ export default function Home() {
         <button className="btn ghost" onClick={() => generateSpriteSheet()} disabled={isGeneratingSpriteSheet}>Regenerate all</button>
       </div>
 
-      <div className="sheet-tabs">
+      <div className={`sheet-tabs ${gameMode === "isometric" ? "iso-tab-matrix" : ""}`}>
         {gameMode === "isometric" ? (
-          sheetPreviewItems.map((sprite) => {
-            const sheet = sprite.action === "jump" ? "jump" : sprite.action === "attack" ? "attack" : sprite.action === "idle" ? "idle" : "walk";
-            const ready = Boolean(sprite.url);
-            const status = getPreviewStatus(sprite, sprite.bgRemovedUrl || sprite.url);
-            return (
-              <button
-                key={sprite.id}
-                className={`sheet-tab action-${sheet} ${selectedIsoSpriteId === sprite.id ? "on" : ""} ${ready ? "ready" : ""} ${selectedGenerationIds.includes(sprite.id) ? "regen-selected" : ""}`}
-                onClick={() => selectSheetPreviewItem(sprite)}
-                title={`${sprite.label} . ${status}`}
-              >
-                <span className="sheet-tab-icon">{renderSheetActionIcon(sprite)}</span>
-                <span className="sheet-tab-label">{sprite.direction}</span>
-                <span className="num">{status}</span>
-              </button>
-            );
-          })
+          <>
+            <div className="iso-tab-rows">
+              {([
+                ["Movement", "walk"],
+                ["Jump", "jump"],
+                ["Attack", "attack"],
+              ] as const).map(([label, action]) => {
+                const rowItems = sheetPreviewItems.filter((sprite) => sprite.action === action);
+                if (!rowItems.length) return null;
+                return (
+                  <div className="iso-tab-row" key={action}>
+                    <span className="iso-tab-row-label">{label}</span>
+                    <div className="iso-tab-cells">{rowItems.map((sprite) => renderIsoSheetTab(sprite, true))}</div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="iso-idle-cell">
+              {sheetPreviewItems.filter((sprite) => sprite.action === "idle").map((sprite) => renderIsoSheetTab(sprite, true))}
+            </div>
+          </>
         ) : (
           (["walk", "jump", "attack", "idle"] as const).map((sheet) => (
             <button key={sheet} className={`sheet-tab action-${sheet} ${activeSheet === sheet ? "on" : ""} ${sheetMap[sheet].sheetUrl ? "ready" : ""} ${selectedGenerationIds.includes(sheet) ? "regen-selected" : ""}`} onClick={() => setActiveSheet(sheet)} title={`${sheetMap[sheet].label} . ${sheetMap[sheet].gridCols}x${sheetMap[sheet].gridRows}`}>
@@ -5130,7 +5172,6 @@ export default function Home() {
           </div>
           <div className="frames-preview-canvas">
             <span className="preview-readout">{String(fps).padStart(2, "0")}fps . {activeSheet}</span>
-            <div className="preview-floor" />
             {visibleFrame ? (
               <img className="preview-sprite" src={visibleFrame.dataUrl} alt="" style={{ transform: direction === "left" ? "scaleX(-1)" : undefined }} />
             ) : (
@@ -5139,8 +5180,17 @@ export default function Home() {
           </div>
           <div className="preview-controls">
             <button className="btn" onClick={() => setIsPlaying(!isPlaying)}>{isPlaying ? "Pause" : "Play"}</button>
+            <button className={`btn ghost ${previewAutoplay ? "on" : ""}`} onClick={() => {
+              const next = !previewAutoplay;
+              setPreviewAutoplay(next);
+              if (next) setIsPlaying(true);
+            }}>Autoplay</button>
             {slider(fps, 2, 24, 1, setFps, "fps")}
             <button className="btn ghost" onClick={() => setDirection(direction === "right" ? "left" : "right")}>{direction}</button>
+          </div>
+          <div className="preview-sheet-nav">
+            <button className="btn ghost mini" onClick={() => navigateSheet(-1)} title="Previous animation sheet"><ArrowLeft size={14} />Previous sheet</button>
+            <button className="btn ghost mini" onClick={() => navigateSheet(1)} title="Next animation sheet">Next sheet<ArrowRight size={14} /></button>
           </div>
           <h3>Extracted frames</h3>
           <div className="frames-thumbs">
@@ -5264,12 +5314,81 @@ export default function Home() {
         {slider(fps, 2, 24, 1, setFps, "fps")}
       </div>
       <section className="sandbox-adjustments">
-        <div className="section-h compact">
-          <span className="crumb">Tweaks</span>
-          <h3>Playback, scale, and export controls</h3>
-          <span className="sub">These values are included in the exported settings file.</span>
+        <div className="sandbox-config-row">
+          <section className="sandbox-config-card viewport-card">
+            <div className="section-h compact">
+              <span className="crumb">Viewport</span>
+              <h3>Play area and export</h3>
+              <span className="sub">Fits the test stage without changing generated pixels.</span>
+            </div>
+            {field("Viewport preset", (
+              <div className="seg wrap">
+                {SANDBOX_VIEWPORT_PRESETS.map((preset) => <button key={preset.id} className={sandboxViewportPreset === preset.id ? "on" : ""} onClick={() => setSandboxViewportPreset(preset.id)}>{preset.label}</button>)}
+              </div>
+            ))}
+            {sandboxViewportPreset === "custom" && field("Viewport size", (
+              <div className="paired-inputs">
+                <input className="studio-input" type="number" min={320} value={sandboxViewportSize.width} onChange={(event) => setSandboxViewportSize((prev) => ({ ...prev, width: Math.max(320, Number(event.target.value) || prev.width) }))} />
+                <input className="studio-input" type="number" min={240} value={sandboxViewportSize.height} onChange={(event) => setSandboxViewportSize((prev) => ({ ...prev, height: Math.max(240, Number(event.target.value) || prev.height) }))} />
+              </div>
+            ), "px")}
+            <div className="button-row export-row">
+              <button className="btn primary" onClick={() => setExportModalOpen(true)}>Export frames</button>
+              <button className="btn ghost" onClick={() => setExportModalOpen(true)}>Export settings</button>
+            </div>
+          </section>
+
+          <section className="sandbox-config-card background-card">
+            <div className="section-h compact">
+              <span className="crumb">Background</span>
+              <h3>Color, image, and mood</h3>
+              <span className="sub">Controls only the sandbox backdrop and background generation prompt.</span>
+            </div>
+            <div className="palette-row">
+              {SANDBOX_BACKGROUND_SWATCHES.map((color) => (
+                <button
+                  key={color}
+                  className={`swatch ${sandboxColorSettings.color === color ? "on" : ""}`}
+                  style={{ background: color }}
+                  title={color}
+                  onClick={() => setSandboxColorSettings((prev) => ({ ...prev, color }))}
+                />
+              ))}
+              <button
+                className={`icon-toggle background-source-toggle ${backgroundImageEnabled ? "on" : ""}`}
+                onClick={() => setBackgroundMode(backgroundImageEnabled ? "default" : "custom")}
+                title={backgroundImageEnabled ? "Using selected background image" : "Using solid background color"}
+              >
+                {backgroundImageEnabled ? <ImageIcon size={14} /> : <Palette size={14} />}
+                <span>{backgroundImageEnabled ? "Image" : "Color"}</span>
+              </button>
+            </div>
+            <div className="button-row">
+              <button className={`btn ${sandboxColorSettings.night ? "primary" : "ghost"}`} onClick={() => setSandboxColorSettings((prev) => ({ ...prev, night: !prev.night }))}>{sandboxColorSettings.night ? "Night on" : "Day"}</button>
+              <button className="btn ghost" onClick={() => setBackgroundPickerOpen(true)}><ImageIcon size={14} />Select background</button>
+              <button className="btn ghost" onClick={() => customBackgroundFileInputRef.current?.click()}><Upload size={14} />Upload background</button>
+              <button className="btn ghost" onClick={clearSandboxBackgroundImage}><RotateCcw size={14} />Clear image</button>
+              <input ref={customBackgroundFileInputRef} type="file" accept="image/*" hidden onChange={(event) => handleCustomBackgroundUpload(event.target.files?.[0])} />
+            </div>
+            {field("Background tone", slider(sandboxColorSettings.tone, -0.65, 0.65, 0.05, (value) => setSandboxColorSettings((prev) => ({ ...prev, tone: value })), ""))}
+            {field("Background prompt guidance", (
+              <textarea
+                className="studio-textarea compact"
+                value={backgroundPromptGuidance}
+                onChange={(event) => setBackgroundPromptGuidance(event.target.value)}
+                placeholder="Optional. Example: dusky pine forest with readable paths; avoid busy detail behind the character."
+              />
+            ), "background generation")}
+          </section>
         </div>
-        <div className="adjust-grid">
+
+        <section className="sandbox-tweak-card">
+          <div className="section-h compact">
+            <span className="crumb">Tweaks</span>
+            <h3>Playback scale and shadow</h3>
+            <span className="sub">Scale values can be included in export metadata; player scale stays play-area only.</span>
+          </div>
+          <div className="adjust-grid">
           {gameMode === "isometric" ? (
             <>
               {field("Walk down", slider(isometricScales.walkDown, 0.4, 2.5, 0.05, (value) => setIsometricScales((prev) => ({ ...prev, walkDown: value })), "x"))}
@@ -5293,66 +5412,14 @@ export default function Home() {
               {field("Player scale", slider(sandboxPlayerScale, 0.5, 2.5, 0.05, setSandboxPlayerScale, "x"), "play area only")}
             </>
           )}
-          {field("Viewport", (
-            <div className="seg wrap">
-              {SANDBOX_VIEWPORT_PRESETS.map((preset) => <button key={preset.id} className={sandboxViewportPreset === preset.id ? "on" : ""} onClick={() => setSandboxViewportPreset(preset.id)}>{preset.label}</button>)}
-            </div>
-          ))}
-          {sandboxViewportPreset === "custom" && field("Viewport size", (
-            <div className="paired-inputs">
-              <input className="studio-input" type="number" min={320} value={sandboxViewportSize.width} onChange={(event) => setSandboxViewportSize((prev) => ({ ...prev, width: Math.max(320, Number(event.target.value) || prev.width) }))} />
-              <input className="studio-input" type="number" min={240} value={sandboxViewportSize.height} onChange={(event) => setSandboxViewportSize((prev) => ({ ...prev, height: Math.max(240, Number(event.target.value) || prev.height) }))} />
-            </div>
-          ), "px")}
           {field("Shadow width", slider(shadowSettings.width, 0.1, 1.6, 0.01, (value) => setShadowSettings((prev) => ({ ...prev, width: value })), "x"))}
           {field("Shadow height", slider(shadowSettings.height, 2, 34, 1, (value) => setShadowSettings((prev) => ({ ...prev, height: value })), "px"))}
           {field("Shadow scale", slider(shadowSettings.scale, 0.4, 2.2, 0.05, (value) => setShadowSettings((prev) => ({ ...prev, scale: value })), "x"))}
           {field("Shadow X", slider(shadowSettings.offsetX, -80, 80, 1, (value) => setShadowSettings((prev) => ({ ...prev, offsetX: value })), "px"))}
           {field("Shadow Y", slider(shadowSettings.offsetY, -50, 60, 1, (value) => setShadowSettings((prev) => ({ ...prev, offsetY: value })), "px"))}
           {field("Shadow opacity", slider(shadowSettings.opacity, 0, 0.8, 0.02, (value) => setShadowSettings((prev) => ({ ...prev, opacity: value })), ""))}
-        </div>
-        <div className="sandbox-background-controls">
-          <div className="palette-row">
-            {SANDBOX_BACKGROUND_SWATCHES.map((color) => (
-              <button
-                key={color}
-                className={`swatch ${sandboxColorSettings.color === color ? "on" : ""}`}
-                style={{ background: color }}
-                title={color}
-                onClick={() => setSandboxColorSettings((prev) => ({ ...prev, color }))}
-              />
-            ))}
-            <button
-              className={`icon-toggle background-source-toggle ${backgroundImageEnabled ? "on" : ""}`}
-              onClick={() => setBackgroundMode(backgroundImageEnabled ? "default" : "custom")}
-              title={backgroundImageEnabled ? "Using selected background image" : "Using solid background color"}
-            >
-              {backgroundImageEnabled ? <ImageIcon size={14} /> : <Palette size={14} />}
-              <span>{backgroundImageEnabled ? "Image" : "Color"}</span>
-            </button>
           </div>
-          <div className="button-row">
-            <button className={`btn ${sandboxColorSettings.night ? "primary" : "ghost"}`} onClick={() => setSandboxColorSettings((prev) => ({ ...prev, night: !prev.night }))}>{sandboxColorSettings.night ? "Night on" : "Day"}</button>
-            <button className="btn ghost" onClick={() => setBackgroundPickerOpen(true)}><ImageIcon size={14} />Select background</button>
-            <button className="btn ghost" onClick={() => customBackgroundFileInputRef.current?.click()}><Upload size={14} />Upload background</button>
-            <button className="btn ghost" onClick={clearSandboxBackgroundImage}><RotateCcw size={14} />Clear image</button>
-            <input ref={customBackgroundFileInputRef} type="file" accept="image/*" hidden onChange={(event) => handleCustomBackgroundUpload(event.target.files?.[0])} />
-          </div>
-          {field("Background tone", slider(sandboxColorSettings.tone, -0.65, 0.65, 0.05, (value) => setSandboxColorSettings((prev) => ({ ...prev, tone: value })), ""))}
-          {field("Background prompt guidance", (
-            <textarea
-              className="studio-textarea compact"
-              value={backgroundPromptGuidance}
-              onChange={(event) => setBackgroundPromptGuidance(event.target.value)}
-              placeholder="Optional. Example: dusky pine forest with readable paths; avoid busy detail behind the character."
-            />
-          ), "background generation")}
-        </div>
-        <div className="button-row export-row">
-          <button className="btn primary" onClick={() => setExportModalOpen(true)}>Export frames</button>
-          <button className="btn ghost" onClick={() => setExportModalOpen(true)}>Export settings</button>
-          <button className="btn ghost" onClick={() => setTweaksOpen(true)}>Open tweaks panel</button>
-        </div>
+        </section>
       </section>
     </div>
   );
@@ -5700,7 +5767,6 @@ export default function Home() {
         </div>
         <button className="btn ghost" onClick={() => setThemeOpen((open) => !open)}><Palette size={15} />Theme</button>
         <button className="btn ghost" onClick={() => (settingsOpen ? saveAndCloseSettings() : openSettings())}><Settings size={15} />Settings</button>
-        <button className="btn ghost" onClick={() => setTweaksOpen((open) => !open)}>Tweaks</button>
         <button className="btn ghost" onClick={() => setExportModalOpen(true)}><Download size={15} />Export</button>
         <button className="btn primary" onClick={runPipeline} disabled={isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg}>
           {(isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg) && <span className="phos-loader" />}
@@ -5916,23 +5982,6 @@ export default function Home() {
         </div>
       )}
 
-      {tweaksOpen && (
-        <aside className="tweaks-panel">
-          <div className="tweaks-head"><b>Tweaks</b><button onClick={() => setTweaksOpen(false)}>x</button></div>
-          {field("FPS", slider(fps, 2, 24, 1, setFps, "fps"))}
-          {field("Background mode", (
-            <div className="seg">
-              <button className={backgroundMode === "default" ? "on" : ""} onClick={() => setBackgroundMode("default")}>color</button>
-              <button className={backgroundMode === "custom" ? "on" : ""} onClick={() => setBackgroundMode("custom")}>image</button>
-            </div>
-          ))}
-          {field("Layer 1", slider(customBgLayerOffsets[0], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [value, prev[1], prev[2]]), "px"))}
-          {field("Layer 2", slider(customBgLayerOffsets[1], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [prev[0], value, prev[2]]), "px"))}
-          {field("Layer 3", slider(customBgLayerOffsets[2], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [prev[0], prev[1], value]), "px"))}
-          {field("Attack scale", slider(sideScrollerScales.attack, 0.5, 2.5, 0.05, (value) => setSideScrollerScales((prev) => ({ ...prev, attack: value })), "x"))}
-        </aside>
-      )}
-
       {settingsOpen && (
         <div className="modal-backdrop settings-backdrop" onClick={cancelSettings}>
           <aside className="settings-panel settings-modal" onClick={(event) => event.stopPropagation()}>
@@ -5944,99 +5993,158 @@ export default function Home() {
               </div>
             </div>
 
-            <section className="settings-section">
-              <h3><KeyRound size={16} /> Providers</h3>
-              <div className="settings-grid two">
-                {PROVIDER_OPTIONS.map((provider) => {
-                  const status = providerKeyStatus[provider.id];
-                  return (
-                    <div className="provider-key-card" key={provider.id}>
-                      <div className="provider-key-head">
-                        <b>{provider.label}</b>
-                        <span className={status.configured ? "ok" : ""}>{status.configured ? `${status.source} . ${status.masked}` : "not configured"}</span>
-                      </div>
-                      <input
-                        className="studio-input"
-                        type="password"
-                        value={providerKeys[provider.id]}
-                        onChange={(event) => {
-                          setProviderKeys((prev) => ({ ...prev, [provider.id]: event.target.value }));
-                          setProviderKeyTests((prev) => ({ ...prev, [provider.id]: { state: "untested", message: "untested" } }));
-                        }}
-                        placeholder={`Paste ${provider.label} API key for this server session`}
-                      />
-                      <div className="button-row">
-                        <button className="btn" onClick={() => saveProviderKey(provider.id)}><KeyRound size={14} /> Set key</button>
-                        <button className="btn ghost" onClick={() => clearProviderKey(provider.id)}><Trash2 size={14} /> Clear runtime</button>
-                      </div>
-                      <div className="provider-test-row">
-                        <button className="btn ghost test-key" onClick={() => testProviderKey(provider.id)} disabled={providerKeyTests[provider.id].state === "pending"}>test key</button>
-                        <span className={`provider-test-icon ${providerKeyTests[provider.id].state}`}>
-                          {providerKeyTests[provider.id].state === "passed" ? <CircleCheck size={16} /> : providerKeyTests[provider.id].state === "failed" ? <CircleX size={16} /> : <Circle size={16} />}
-                        </span>
-                        <em>{providerKeyTests[provider.id].message}</em>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              {providerKeyMessage && <p className="field-note">{providerKeyMessage}</p>}
-            </section>
+            <nav className="settings-tabs" aria-label="Settings tabs">
+              {([
+                ["filepaths", "Filepaths", FolderOpen],
+                ["preferences", "Preferences", Palette],
+                ["models", "Models", KeyRound],
+                ["flow", "Flow", Sparkles],
+              ] as const).map(([id, label, Icon]) => (
+                <button key={id} className={settingsTab === id ? "on" : ""} onClick={() => setSettingsTab(id)}>
+                  <Icon size={15} />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </nav>
 
-            <section className="settings-section">
-              <h3><FolderOpen size={16} /> Paths and cache</h3>
-              <div className="settings-grid two">
-                {field("Cache location", (
-                  <div className="stacked-control">
-                    <input className="studio-input" value={cacheDirInput} onChange={(event) => setCacheDirInput(event.target.value)} placeholder={cacheInfo?.dir || "generated-cache"} />
-                    <div className="button-row">
-                      <button className="btn" onClick={updateCacheDir}>Set cache dir</button>
-                      <button className="btn ghost" onClick={openCacheDir}><FolderOpen size={14} />Open cache</button>
-                      <button className="btn ghost" onClick={clearCacheDir}><Trash2 size={14} />Purge</button>
-                    </div>
+            <div className="settings-tab-panel">
+              {settingsTab === "filepaths" && (
+                <section className="settings-section">
+                  <h3><FolderOpen size={16} /> Paths and cache</h3>
+                  <div className="settings-grid two">
+                    {field("Cache location", (
+                      <div className="stacked-control">
+                        <input className="studio-input" value={cacheDirInput} onChange={(event) => setCacheDirInput(event.target.value)} placeholder={cacheInfo?.dir || "generated-cache"} />
+                        <div className="button-row">
+                          <button className="btn" onClick={updateCacheDir}>Set cache dir</button>
+                          <button className="btn ghost" onClick={openCacheDir}><FolderOpen size={14} />Open cache</button>
+                          <button className="btn ghost" onClick={clearCacheDir}><Trash2 size={14} />Purge</button>
+                        </div>
+                      </div>
+                    ), cacheInfo?.dir)}
+                    {field("Default save location", (
+                      <div className="stacked-control">
+                        <input className="studio-input" value={defaultSaveLocation} onChange={(event) => setDefaultSaveLocation(event.target.value)} placeholder="Manual path, e.g. P:\\project\\exports" />
+                        <div className="button-row">
+                          <button className="btn ghost" onClick={chooseDefaultSaveDirectory}><FolderOpen size={14} />Browse</button>
+                          <button className="btn ghost" onClick={() => setDefaultSaveLocation("")}><RotateCcw size={14} />Default</button>
+                        </div>
+                      </div>
+                    ), defaultSaveLocation || "app default")}
                   </div>
-                ), cacheInfo?.dir)}
-                {field("Default save location", (
-                  <div className="stacked-control">
-                    <input className="studio-input" value={defaultSaveLocation} onChange={(event) => setDefaultSaveLocation(event.target.value)} placeholder="Manual path, e.g. P:\\project\\exports" />
-                    <div className="button-row">
-                      <button className="btn ghost" onClick={chooseDefaultSaveDirectory}><FolderOpen size={14} />Browse</button>
-                      <button className="btn ghost" onClick={() => setDefaultSaveLocation("")}><RotateCcw size={14} />Default</button>
+                  {cacheStatus && <p className="field-note">{cacheStatus}</p>}
+                </section>
+              )}
+
+              {settingsTab === "preferences" && (
+                <>
+                  <section className="settings-section">
+                    <h3><Palette size={16} /> Theme and text</h3>
+                    <div className="settings-grid two">
+                      {field("Theme", (
+                        <select className="studio-input" value={themeId} onChange={(event) => applyTheme(event.target.value as ThemeId)}>
+                          {THEME_OPTIONS.map((theme) => <option key={theme.id} value={theme.id}>{theme.label}</option>)}
+                        </select>
+                      ))}
+                      {field("Font", (
+                        <select className="studio-input" value={fontId} onChange={(event) => setFontId(event.target.value as FontId)} disabled={!fontOverrideEnabled}>
+                          {FONT_OPTIONS.map((font) => <option key={font.id} value={font.id}>{font.label}</option>)}
+                        </select>
+                      ), fontOverrideEnabled ? "custom" : `theme: ${FONT_OPTIONS.find((font) => font.id === activeTheme.defaultFont)?.label}`)}
+                      {checkbox(fontOverrideEnabled, setFontOverrideEnabled, "Override theme font")}
+                      {field("Font size", slider(fontScale, 0.85, 1.35, 0.01, setFontScale, "x"))}
+                      {field("Primary text color", <input className="studio-input color-input" type="color" value={primaryFontColor} onChange={(event) => setPrimaryFontColor(event.target.value)} />)}
+                      {field("Muted text color", <input className="studio-input color-input" type="color" value={mutedFontColor} onChange={(event) => setMutedFontColor(event.target.value)} />)}
                     </div>
+                  </section>
+                  <section className="settings-section compact">
+                    <h3><Info size={16} /> App alerts</h3>
+                    <div className="settings-grid two">
+                      {checkbox(completionAlertsEnabled, setCompletionAlertsEnabled, "Completion alerts")}
+                      {checkbox(completionSoundEnabled, setCompletionSoundEnabled, "Completion sound")}
+                    </div>
+                  </section>
+                </>
+              )}
+
+              {settingsTab === "models" && (
+                <section className="settings-section">
+                  <h3><KeyRound size={16} /> Providers</h3>
+                  <div className="settings-grid two">
+                    {PROVIDER_OPTIONS.map((provider) => {
+                      const status = providerKeyStatus[provider.id];
+                      return (
+                        <div className="provider-key-card" key={provider.id}>
+                          <div className="provider-key-head">
+                            <b>{provider.label}</b>
+                            <span className={status.configured ? "ok" : ""}>{status.configured ? `${status.source} . ${status.masked}` : "not configured"}</span>
+                          </div>
+                          <input
+                            className="studio-input"
+                            type="password"
+                            value={providerKeys[provider.id]}
+                            onChange={(event) => {
+                              setProviderKeys((prev) => ({ ...prev, [provider.id]: event.target.value }));
+                              setProviderKeyTests((prev) => ({ ...prev, [provider.id]: { state: "untested", message: "untested" } }));
+                            }}
+                            placeholder={`Paste ${provider.label} API key for this server session`}
+                          />
+                          <div className="button-row">
+                            <button className="btn" onClick={() => saveProviderKey(provider.id)}><KeyRound size={14} /> Set key</button>
+                            <button className="btn ghost" onClick={() => clearProviderKey(provider.id)}><Trash2 size={14} /> Clear runtime</button>
+                          </div>
+                          <div className="provider-test-row">
+                            <button className="btn ghost test-key" onClick={() => testProviderKey(provider.id)} disabled={providerKeyTests[provider.id].state === "pending"}>test key</button>
+                            <span className={`provider-test-icon ${providerKeyTests[provider.id].state}`}>
+                              {providerKeyTests[provider.id].state === "passed" ? <CircleCheck size={16} /> : providerKeyTests[provider.id].state === "failed" ? <CircleX size={16} /> : <Circle size={16} />}
+                            </span>
+                            <em>{providerKeyTests[provider.id].message}</em>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ), defaultSaveLocation || "app default")}
-              </div>
-              {cacheStatus && <p className="field-note">{cacheStatus}</p>}
-            </section>
+                  {providerKeyMessage && <p className="field-note">{providerKeyMessage}</p>}
+                  <p className="field-note">Runtime API keys are stored only in the running Next server process. They apply immediately and disappear when the server restarts.</p>
+                </section>
+              )}
 
-            <section className="settings-section">
-              <h3><Palette size={16} /> Theme and text</h3>
-              <div className="settings-grid two">
-                {field("Theme", (
-                  <select className="studio-input" value={themeId} onChange={(event) => setThemeId(event.target.value as ThemeId)}>
-                    {THEME_OPTIONS.map((theme) => <option key={theme.id} value={theme.id}>{theme.label}</option>)}
-                  </select>
-                ))}
-                {field("Font", (
-                  <select className="studio-input" value={fontId} onChange={(event) => setFontId(event.target.value as FontId)} disabled={!fontOverrideEnabled}>
-                    {FONT_OPTIONS.map((font) => <option key={font.id} value={font.id}>{font.label}</option>)}
-                  </select>
-                ), fontOverrideEnabled ? "custom" : `theme: ${FONT_OPTIONS.find((font) => font.id === activeTheme.defaultFont)?.label}`)}
-                {checkbox(fontOverrideEnabled, setFontOverrideEnabled, "Override theme font")}
-                {field("Font size", slider(fontScale, 0.85, 1.35, 0.01, setFontScale, "x"))}
-                {field("Primary text color", <input className="studio-input color-input" type="color" value={primaryFontColor} onChange={(event) => setPrimaryFontColor(event.target.value)} />)}
-                {field("Muted text color", <input className="studio-input color-input" type="color" value={mutedFontColor} onChange={(event) => setMutedFontColor(event.target.value)} />)}
-              </div>
-            </section>
-
-            <section className="settings-section compact">
-              <h3><Info size={16} /> App</h3>
-              <div className="settings-grid two">
-                {checkbox(completionAlertsEnabled, setCompletionAlertsEnabled, "Completion alerts")}
-                {checkbox(completionSoundEnabled, setCompletionSoundEnabled, "Completion sound")}
-              </div>
-              <p className="field-note">Runtime API keys are stored only in the running Next server process. They apply immediately and disappear when the server restarts.</p>
-            </section>
+              {settingsTab === "flow" && (
+                <section className="settings-section flow-settings">
+                  <h3><Sparkles size={16} /> Prompt and generation flow</h3>
+                  <div className="flow-lane">
+                    {["Concept", "Character", "Sheets", "Cut-outs", "Frames", "Sandbox", "Export"].map((label, index) => (
+                      <span key={label} title={index === 0 ? "User prompt and optional source image" : index === 1 ? "Provider image call creates candidates" : index === 2 ? "Locked character image steers movement sheets" : index === 3 ? "Background removal prepares clean sprite sheets" : index === 4 ? "Grid slices produce frame PNGs" : index === 5 ? "Playtest scale and shadow are view-only until export metadata" : "Normalized 512x512 frame packaging"}>
+                        {label}
+                        {index < 6 && <ChevronRight size={13} />}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flow-card-grid">
+                    <article className="flow-card">
+                      <b>Character prompt</b>
+                      <p>Concept prompt, optional uploaded source note, selected visual styles, custom style text, style steering, and style reference image are merged into the character candidate request.</p>
+                      <em>Injection points: style steering applies to all candidates; custom style candidate becomes its own candidate prompt.</em>
+                    </article>
+                    <article className="flow-card">
+                      <b>Sprite prompt</b>
+                      <p>The locked character image is sent as the identity reference. Each sheet adds its action/direction label, selected style language, motion guidance, and attack modifier when relevant.</p>
+                      <em>References: character candidate image, optional style reference image, and per-run regen guidance.</em>
+                    </article>
+                    <article className="flow-card">
+                      <b>Regeneration</b>
+                      <p>Selected sheet cards rebuild only those prompts. Existing generated sheets remain in the gallery while each regenerated sheet updates its preview as soon as it returns.</p>
+                      <em>Injection points: selected regeneration guidance is appended after the base sheet prompt.</em>
+                    </article>
+                    <article className="flow-card">
+                      <b>Background and export</b>
+                      <p>Background generation uses the current game mode, background guidance, color/day-night choices, and the locked character context. Export normalizes frames and can include sandbox tweak metadata.</p>
+                      <em>Output path note comes from Filepaths; browser download still controls final placement.</em>
+                    </article>
+                  </div>
+                </section>
+              )}
+            </div>
           </aside>
         </div>
       )}
@@ -6066,7 +6174,7 @@ export default function Home() {
           {field("Dark style", (
             <div className="theme-grid">
               {THEME_OPTIONS.map((theme) => (
-                <button key={theme.id} className={`theme-choice ${themeId === theme.id ? "on" : ""}`} data-theme-swatch={theme.id} onClick={() => setThemeId(theme.id)}>
+                <button key={theme.id} className={`theme-choice ${themeId === theme.id ? "on" : ""}`} data-theme-swatch={theme.id} onClick={() => applyTheme(theme.id)}>
                   <i />
                   <span>{theme.label}</span>
                   <em>{FONT_OPTIONS.find((font) => font.id === theme.defaultFont)?.label}</em>
