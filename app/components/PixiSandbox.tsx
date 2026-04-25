@@ -19,6 +19,8 @@ interface Frame {
 interface CharacterShadowSettings {
   width: number;
   height: number;
+  scale: number;
+  offsetX: number;
   opacity: number;
   offsetY: number;
 }
@@ -59,6 +61,8 @@ const DEFAULT_SANDBOX_PLAYER_SCALE = 1;
 const DEFAULT_SHADOW_SETTINGS: CharacterShadowSettings = {
   width: 0.33,
   height: 6,
+  scale: 1,
+  offsetX: 0,
   opacity: 0.35,
   offsetY: 2,
 };
@@ -89,6 +93,7 @@ interface PixiSandboxProps {
   spriteScales?: SideScrollerScales;
   sandboxPlayerScale?: number;
   shadowSettings?: Partial<CharacterShadowSettings>;
+  backgroundImageEnabled?: boolean;
   backgroundColor?: string;
   backgroundTone?: Partial<BackgroundToneSettings>;
   lightingSettings?: Partial<LightingSettings>;
@@ -126,6 +131,7 @@ export default function PixiSandbox({
   spriteScales,
   sandboxPlayerScale,
   shadowSettings,
+  backgroundImageEnabled = true,
   backgroundColor = "#1a1a2e",
   backgroundTone,
   lightingSettings,
@@ -191,6 +197,7 @@ export default function PixiSandbox({
   const idleFrameDataRef = useRef<Frame[]>([]);
   const bgLayersRef = useRef<HTMLImageElement[]>([]);
   const bgLoadedRef = useRef(false);
+  const backgroundImageEnabledRef = useRef(backgroundImageEnabled);
   // Custom background layers
   const customBgLayersRef = useRef<HTMLImageElement[]>([]);
   const customBgLoadedRef = useRef(false);
@@ -203,6 +210,7 @@ export default function PixiSandbox({
 
   // Sync fpsRef immediately during render (not in useEffect which runs async)
   fpsRef.current = fps;
+  backgroundImageEnabledRef.current = backgroundImageEnabled;
 
   const WORLD_WIDTH = 800;
   const WORLD_HEIGHT = 400;
@@ -477,11 +485,15 @@ export default function PixiSandbox({
     }
 
     // Draw background layers with parallax
-    const useSingleCustomBg = singleBgLoadedRef.current && singleBgRef.current !== null;
-    const useCustomBg = !useSingleCustomBg && customBgLoadedRef.current && customBgLayersRef.current.length > 0;
+    const imagesEnabled = backgroundImageEnabledRef.current;
+    const useSingleCustomBg = imagesEnabled && singleBgLoadedRef.current && singleBgRef.current !== null;
+    const useCustomBg = imagesEnabled && !useSingleCustomBg && customBgLoadedRef.current && customBgLayersRef.current.length > 0;
     const customBgLayers = customBgLayersRef.current;
 
-    if (useSingleCustomBg) {
+    if (!imagesEnabled) {
+      ctx.fillStyle = backgroundColorRef.current;
+      ctx.fillRect(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+    } else if (useSingleCustomBg) {
       const layer = singleBgRef.current!;
       const scale = WORLD_HEIGHT / layer.naturalHeight;
       const scaledWidth = layer.naturalWidth * scale;
@@ -690,12 +702,12 @@ export default function PixiSandbox({
       // Shadow
       const shadowScale = Math.max(0.3, 1 + state.y / 100);
       const currentShadow = shadowSettingsRef.current;
-      const shadowWidth = (currentShadow.width * contentBounds.width * scale) * shadowScale;
-      const shadowHeight = currentShadow.height * shadowScale;
+      const shadowWidth = (currentShadow.width * contentBounds.width * scale) * shadowScale * currentShadow.scale;
+      const shadowHeight = currentShadow.height * shadowScale * currentShadow.scale;
       const shadowOpacity = Math.min(1, Math.max(0, currentShadow.opacity * shadowScale));
       ctx.fillStyle = `rgba(0, 0, 0, ${shadowOpacity})`;
       ctx.beginPath();
-      ctx.ellipse(screenX, GROUND_Y + currentShadow.offsetY, shadowWidth, shadowHeight, 0, 0, Math.PI * 2);
+      ctx.ellipse(screenX + currentShadow.offsetX, GROUND_Y + currentShadow.offsetY, shadowWidth, shadowHeight, 0, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.save();
@@ -753,6 +765,7 @@ export default function PixiSandbox({
     canvas.height = WORLD_HEIGHT;
     canvas.style.display = "block";
     canvas.style.borderRadius = "8px";
+    canvas.style.objectFit = "contain";
     containerRef.current.appendChild(canvas);
     canvasRef.current = canvas;
 
@@ -766,7 +779,13 @@ export default function PixiSandbox({
 
     animationRef.current = requestAnimationFrame(gameLoop);
 
+    const isEditableTarget = (target: EventTarget | null) => {
+      const element = target as HTMLElement | null;
+      return Boolean(element?.closest("input, textarea, select, [contenteditable='true']"));
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
+      const gameplayKey = [" ", "Spacebar", "w", "W", "ArrowUp", "a", "A", "ArrowLeft", "d", "D", "ArrowRight", "j", "J", "k", "K"].includes(e.key);
+      if (gameplayKey && !isEditableTarget(e.target)) e.preventDefault();
       if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") {
         keysPressed.current.add("right");
       }
@@ -774,7 +793,7 @@ export default function PixiSandbox({
         keysPressed.current.add("left");
       }
       // Jump on W or Up arrow - only if on ground and not attacking
-      if ((e.key === "w" || e.key === "W" || e.key === "ArrowUp") && !characterState.current.isJumping && !characterState.current.isAttacking) {
+      if ((e.key === " " || e.key === "Spacebar" || e.key === "w" || e.key === "W" || e.key === "ArrowUp" || e.key === "k" || e.key === "K") && !characterState.current.isJumping && !characterState.current.isAttacking) {
         characterState.current.isJumping = true;
         characterState.current.velocityY = JUMP_VELOCITY;
         characterState.current.jumpFrameIndex = 0;
@@ -789,6 +808,8 @@ export default function PixiSandbox({
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
+      const gameplayKey = [" ", "Spacebar", "w", "W", "ArrowUp", "a", "A", "ArrowLeft", "d", "D", "ArrowRight", "j", "J", "k", "K"].includes(e.key);
+      if (gameplayKey && !isEditableTarget(e.target)) e.preventDefault();
       if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") {
         keysPressed.current.delete("right");
       }

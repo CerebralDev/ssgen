@@ -1,12 +1,7 @@
-import { fal } from "@fal-ai/client";
 import { NextRequest, NextResponse } from "next/server";
-import { generateImage, GenerationSize, ImageModel, GptImageQuality } from "../../lib/generate-image";
+import { generateImage, GenerationSize } from "../../lib/generate-image";
+import { GptImageQuality, normalizeProviderSelection } from "../../lib/provider-config";
 import { getVisualStylePrompt } from "../../lib/visual-styles";
-
-// Configure fal client with API key from environment
-fal.config({
-  credentials: process.env.FAL_KEY,
-});
 
 const VALID_GENERATION_SIZES = ["512", "768", "1024", "standard", "large"] as const;
 
@@ -73,7 +68,10 @@ export async function POST(request: NextRequest) {
     const {
       prompt,
       imageUrl,
+      provider: rawProvider,
+      imageProvider,
       imageModel,
+      model: rawModel,
       gptImageQuality,
       generationSize: rawGenerationSize,
       visualStyleId,
@@ -82,7 +80,12 @@ export async function POST(request: NextRequest) {
       styleReferenceImageUrl,
       styleReferenceImageUrls,
     } = await request.json();
-    const model: ImageModel = imageModel === "gpt-image-2" ? "gpt-image-2" : "nano-banana-pro";
+    const { provider, model } = normalizeProviderSelection({
+      provider: rawProvider,
+      imageProvider,
+      imageModel,
+      model: rawModel,
+    });
     const quality: GptImageQuality | undefined =
       gptImageQuality === "low" || gptImageQuality === "medium" || gptImageQuality === "high"
         ? gptImageQuality
@@ -110,6 +113,7 @@ export async function POST(request: NextRequest) {
         : IMAGE_TO_STYLE_PROMPT(stylePrompt);
 
       const image = await generateImage({
+        provider,
         model,
         prompt: fullPrompt,
         imageUrls: imageUrlsForPrompt,
@@ -137,6 +141,7 @@ export async function POST(request: NextRequest) {
     const fullPrompt = `${prompt}. ${CHARACTER_STYLE_PROMPT(stylePrompt)}`;
 
     const image = await generateImage({
+      provider,
       model,
       prompt: fullPrompt,
       imageUrls: imageUrlsForPrompt,
@@ -158,6 +163,7 @@ export async function POST(request: NextRequest) {
       console.error("Error body:", JSON.stringify((error as { body: unknown }).body, null, 2));
     }
     const message = error instanceof Error && error.message ? error.message : "Failed to generate character";
-    return NextResponse.json({ error: message }, { status: 500 });
+    const status = /API key|not configured|required/i.test(message) ? 400 : 500;
+    return NextResponse.json({ error: message }, { status });
   }
 }

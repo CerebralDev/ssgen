@@ -1,6 +1,6 @@
 # Migration Log
 
-Last updated: 2026-04-23
+Last updated: 2026-04-24
 
 ## Ported Into This Fork
 
@@ -25,11 +25,36 @@ The following items from the old handoff remain intentionally unported or incomp
 - extraction editor, erase tools, drag-drop reorder, flipped-order correction
 - sandbox jump travel/arc tuning
 - attack offset controls
-- shadow controls
-- character-size/export-scaling redesign
-- map guidance prompt UI
-- session save/load
+- character-size/export-scaling redesign beyond the current sandbox-only player scale
 - full QA cleanup pass
+
+## 0.4.24 Provider/Settings Pass
+
+Completed in this pass:
+
+- provider-scoped generation selector with fal.ai and direct OpenAI Image API support
+- server-memory runtime API key setup from Settings, with masked configured status
+- centered Settings and About modals
+- primary and muted text color controls plus broader font-size application
+- default save location manual/default controls and cache path controls in Settings
+- cached character candidate browsing/import into the candidate gallery
+- saved custom style rename/edit flow
+- outline icon use for style preview and topbar actions
+- topbar chevron process timeline
+- sandbox-only player scale applied to side-scroller and isometric play modes
+- provider-aware budget labels with OpenAI/GPT estimate fallback
+- modal-driven export stage and shared export settings flow
+- normalized 512x512 transparent frame export with alpha trimming and sandbox scale application
+- compact generated-sheet tabs, placeholder-only empty sheet states, and regen-selected highlighting
+- non-modal completion alerts with optional sound controls
+- dockable pipeline console
+- sandbox viewport presets, shared background controls, and expanded shadow controls
+
+Still deferred:
+
+- deeper extraction editor tools, erase tools, drag-drop reorder, and flipped-order correction
+- sandbox jump travel/arc tuning and dedicated attack offset controls
+- full visual QA pass across all responsive breakpoints
 
 ## Commit Map
 

@@ -1,10 +1,6 @@
 import { fal } from "@fal-ai/client";
 import { NextRequest, NextResponse } from "next/server";
-
-// Configure fal client with API key from environment
-fal.config({
-  credentials: process.env.FAL_KEY,
-});
+import { getProviderCredential } from "../../lib/runtime-credentials";
 
 export async function POST(request: NextRequest) {
   try {
@@ -16,6 +12,15 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
+
+    const falKey = getProviderCredential("fal");
+    if (!falKey) {
+      return NextResponse.json(
+        { error: "FAL API key is required for background removal. Add it in Settings or set FAL_KEY." },
+        { status: 400 }
+      );
+    }
+    fal.config({ credentials: falKey });
 
     const result = await fal.subscribe("fal-ai/bria/background/remove", {
       input: {

@@ -1,6 +1,6 @@
 {
   "name": "sprite-sheet-creator",
-  "version": "0.1.0",
+  "version": "0.4.24",
   "private": true,
   "scripts": {
     "dev": "next dev",
@@ -10,7 +10,9 @@
   },
   "dependencies": {
     "@fal-ai/client": "^1.2.1",
+    "lucide-react": "^1.11.0",
     "next": "^14.2.21",
+    "openai": "^6.34.0",
     "pixi.js": "^8.0.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

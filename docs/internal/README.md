@@ -31,6 +31,7 @@ These pieces are useful for internal workflow but may not be strong upstream can
 - local generated-image cache management
 - configurable cache directory on the local machine
 - shell-open cache directory behavior
+- server-memory runtime provider keys entered through Settings
 
 Treat those as optional or separable if upstream contribution becomes realistic.
 

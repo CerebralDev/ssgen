@@ -68,17 +68,19 @@ export async function listCacheFiles() {
 export async function saveRemoteImageToCache(input: {
   imageUrl: string;
   sessionId?: string;
+  provider?: string;
   model?: string;
   spriteId?: string;
   stage?: string;
 }) {
   const dir = await getCacheDir();
   const session = safeSegment(input.sessionId || new Date().toISOString().slice(0, 10));
+  const provider = safeSegment(input.provider || "provider");
   const model = safeSegment(input.model || "unknown-model");
   const sprite = safeSegment(input.spriteId || "image");
   const stage = safeSegment(input.stage || "generated");
 
-  await fs.mkdir(path.join(dir, session, model, stage), { recursive: true });
+  await fs.mkdir(path.join(dir, session, provider, model, stage), { recursive: true });
 
   const response = await fetch(input.imageUrl);
   if (!response.ok) throw new Error(`Failed to download image: ${response.status}`);
@@ -87,7 +89,7 @@ export async function saveRemoteImageToCache(input: {
   const contentType = response.headers.get("content-type") || "";
   const ext = contentType.includes("jpeg") ? "jpg" : contentType.includes("webp") ? "webp" : "png";
   const fileName = `${sprite}-${Date.now()}.${ext}`;
-  const fullPath = path.join(dir, session, model, stage, fileName);
+  const fullPath = path.join(dir, session, provider, model, stage, fileName);
   await fs.writeFile(fullPath, bytes);
 
   const relativePath = path.relative(dir, fullPath).replace(/\\/g, "/");

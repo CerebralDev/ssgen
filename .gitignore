@@ -24,6 +24,7 @@ yarn-error.log*
 .codex-dev-server*.log
 .codex-port-*.log
 .codex-port-*.err
+.codex-next-*.log
 
 # Local env files
 .env

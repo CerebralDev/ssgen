@@ -43,6 +43,20 @@ export interface IsometricScales {
   idle: number;
 }
 
+interface CharacterShadowSettings {
+  width: number;
+  height: number;
+  scale: number;
+  offsetX: number;
+  opacity: number;
+  offsetY: number;
+}
+
+interface BackgroundToneSettings {
+  color: string;
+  opacity: number;
+}
+
 export const DEFAULT_ISOMETRIC_SCALES: IsometricScales = {
   walkDown: 1,
   walkUp: 1,
@@ -73,6 +87,12 @@ interface IsometricSandboxProps {
   mapUrl?: string | null;
   spriteScales?: IsometricScales;
   mapScale?: number;
+  sandboxPlayerScale?: number;
+  shadowSettings?: Partial<CharacterShadowSettings>;
+  backgroundImageEnabled?: boolean;
+  backgroundColor?: string;
+  backgroundTone?: Partial<BackgroundToneSettings>;
+  night?: boolean;
 }
 
 interface LoadedSprite extends SandboxSprite {
@@ -84,6 +104,18 @@ const VIEWPORT_HEIGHT = 600;
 const FALLBACK_WORLD_WIDTH = 1800;
 const FALLBACK_WORLD_HEIGHT = 1200;
 const MOVE_SPEED = 3;
+const DEFAULT_SHADOW_SETTINGS: CharacterShadowSettings = {
+  width: 0.33,
+  height: 6,
+  scale: 1,
+  offsetX: 0,
+  opacity: 0.3,
+  offsetY: -2,
+};
+const DEFAULT_BACKGROUND_TONE: BackgroundToneSettings = {
+  color: "rgba(255, 255, 255, 0)",
+  opacity: 0,
+};
 
 function directionFromVector(dx: number, dy: number, mode: "4-way" | "8-way"): IsoDirection {
   if (mode === "4-way") {
@@ -143,13 +175,31 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
     mapScale = 1,
     movementMode = "4-way",
     spriteScales,
+    sandboxPlayerScale = 1,
+    shadowSettings,
+    backgroundImageEnabled = true,
+    backgroundColor = "#2d5a27",
+    backgroundTone,
+    night = false,
   } = props;
   const inputSprites = useMemo(() => props.sprites?.length ? props.sprites : buildLegacySprites(props), [props]);
   const scales = spriteScales ?? DEFAULT_ISOMETRIC_SCALES;
   const scalesRef = useRef(scales);
   scalesRef.current = scales;
+  const playerScaleRef = useRef(sandboxPlayerScale);
+  playerScaleRef.current = Math.max(0.1, sandboxPlayerScale);
+  const shadowSettingsRef = useRef(DEFAULT_SHADOW_SETTINGS);
+  shadowSettingsRef.current = { ...DEFAULT_SHADOW_SETTINGS, ...shadowSettings };
+  const backgroundColorRef = useRef(backgroundColor);
+  backgroundColorRef.current = backgroundColor;
+  const backgroundToneRef = useRef(DEFAULT_BACKGROUND_TONE);
+  backgroundToneRef.current = { ...DEFAULT_BACKGROUND_TONE, ...backgroundTone };
+  const nightRef = useRef(night);
+  nightRef.current = night;
   const mapScaleRef = useRef(mapScale);
   mapScaleRef.current = mapScale;
+  const backgroundImageEnabledRef = useRef(backgroundImageEnabled);
+  backgroundImageEnabledRef.current = backgroundImageEnabled;
   const movementModeRef = useRef(movementMode);
   movementModeRef.current = movementMode;
   const containerRef = useRef<HTMLDivElement>(null);
@@ -287,10 +337,10 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
     if (mapH < VIEWPORT_HEIGHT) cameraY = -(VIEWPORT_HEIGHT - mapH) / 2;
 
     ctx.clearRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-    if (mapLoadedRef.current && mapImg) {
+    if (backgroundImageEnabledRef.current && mapLoadedRef.current && mapImg) {
       ctx.drawImage(mapImg, -cameraX, -cameraY, mapW, mapH);
     } else {
-      ctx.fillStyle = "#2d5a27";
+      ctx.fillStyle = backgroundColorRef.current;
       ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
       ctx.strokeStyle = "rgba(255,255,255,0.05)";
       for (let x = -cameraX % 32; x < VIEWPORT_WIDTH; x += 32) {
@@ -309,6 +359,18 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
       ctx.font = "16px Arial";
       ctx.textAlign = "center";
       ctx.fillText(mapUrl ? "Loading map..." : "Generate a map to explore!", VIEWPORT_WIDTH / 2, VIEWPORT_HEIGHT / 2);
+    }
+
+    const tone = backgroundToneRef.current;
+    if (tone.opacity > 0) {
+      ctx.fillStyle = tone.color;
+      ctx.globalAlpha = tone.opacity;
+      ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+      ctx.globalAlpha = 1;
+    }
+    if (nightRef.current) {
+      ctx.fillStyle = "rgba(7, 17, 31, 0.38)";
+      ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
     }
 
     const currentFps = fpsRef.current;
@@ -382,7 +444,7 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
       const baseScale = 84 / Math.max(1, referenceFrame.contentBounds.height);
       const key = scaleKey(action, state.direction);
       const multiplier = scalesRef.current[key] ?? 1;
-      const scale = baseScale * multiplier;
+      const scale = baseScale * multiplier * playerScaleRef.current;
       const screenX = state.worldX - cameraX;
       const screenY = state.worldY - cameraY;
       const bounds = frame.contentBounds;
@@ -398,9 +460,18 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
       const jumpLift = action === "jump" ? Math.sin(jumpProgress * Math.PI) * 34 : 0;
       const drawY = screenY - contentCenterY - jumpLift;
 
-      ctx.fillStyle = "rgba(0, 0, 0, 0.3)";
+      const currentShadow = shadowSettingsRef.current;
+      ctx.fillStyle = `rgba(0, 0, 0, ${Math.max(0, Math.min(1, currentShadow.opacity))})`;
       ctx.beginPath();
-      ctx.ellipse(screenX, screenY + (bounds.height * scale) / 2 - 2, (bounds.width * scale) / 3, 6, 0, 0, Math.PI * 2);
+      ctx.ellipse(
+        screenX + currentShadow.offsetX,
+        screenY + (bounds.height * scale) / 2 + currentShadow.offsetY,
+        ((bounds.width * scale) / 3) * currentShadow.width * 3 * currentShadow.scale,
+        currentShadow.height * currentShadow.scale,
+        0,
+        0,
+        Math.PI * 2
+      );
       ctx.fill();
 
       ctx.save();
@@ -433,12 +504,19 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
     canvas.style.borderRadius = "8px";
     canvas.style.width = "100%";
     canvas.style.height = "100%";
+    canvas.style.objectFit = "contain";
     containerRef.current.appendChild(canvas);
     canvasRef.current = canvas;
     lastTimeRef.current = performance.now();
     animationRef.current = requestAnimationFrame(gameLoop);
 
+    const isEditableTarget = (target: EventTarget | null) => {
+      const element = target as HTMLElement | null;
+      return Boolean(element?.closest("input, textarea, select, [contenteditable='true']"));
+    };
     const handleKeyDown = (e: KeyboardEvent) => {
+      const gameplayKey = [" ", "Spacebar", "w", "W", "ArrowUp", "s", "S", "ArrowDown", "a", "A", "ArrowLeft", "d", "D", "ArrowRight", "j", "J", "k", "K"].includes(e.key);
+      if (gameplayKey && !isEditableTarget(e.target)) e.preventDefault();
       if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") keysPressed.current.add("right");
       if (e.key === "a" || e.key === "A" || e.key === "ArrowLeft") keysPressed.current.add("left");
       if (e.key === "w" || e.key === "W" || e.key === "ArrowUp") keysPressed.current.add("up");
@@ -448,13 +526,15 @@ export default function IsometricSandbox(props: IsometricSandboxProps) {
         stateRef.current.attackFrameIndex = 0;
         stateRef.current.attackFrameTime = 0;
       }
-      if ((e.key === " " || e.key === "k" || e.key === "K") && !stateRef.current.isJumping && getSprite("jump", stateRef.current.direction)) {
+      if ((e.key === " " || e.key === "Spacebar" || e.key === "k" || e.key === "K") && !stateRef.current.isJumping && getSprite("jump", stateRef.current.direction)) {
         stateRef.current.isJumping = true;
         stateRef.current.jumpFrameIndex = 0;
         stateRef.current.jumpFrameTime = 0;
       }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
+      const gameplayKey = [" ", "Spacebar", "w", "W", "ArrowUp", "s", "S", "ArrowDown", "a", "A", "ArrowLeft", "d", "D", "ArrowRight", "j", "J", "k", "K"].includes(e.key);
+      if (gameplayKey && !isEditableTarget(e.target)) e.preventDefault();
       if (e.key === "d" || e.key === "D" || e.key === "ArrowRight") keysPressed.current.delete("right");
       if (e.key === "a" || e.key === "A" || e.key === "ArrowLeft") keysPressed.current.delete("left");
       if (e.key === "w" || e.key === "W" || e.key === "ArrowUp") keysPressed.current.delete("up");

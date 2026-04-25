@@ -94,3 +94,24 @@ Sources:
    - Restart local production server on port 3005 after rebuild.
    - Commit and push implementation.
 
+## Provider, Settings, and Workflow Polish Update
+
+Established for the 0.4.24 pass:
+
+- Generation now needs an explicit provider selector above the model selector. `fal.ai` remains the default provider; `OpenAI` selects the direct OpenAI Image API.
+- Provider models are scoped by provider. fal keeps `fal-ai/nano-banana-pro` and fal-hosted `openai/gpt-image-2`; OpenAI exposes `gpt-image-2`, `gpt-image-1.5`, `gpt-image-1`, and `gpt-image-1-mini`.
+- API keys are configured from Settings and stored only in server memory for the current running Next.js process. `.env` keys remain supported as fallback defaults, but changing keys no longer requires reload when using Settings.
+- Settings and About should be centered modals. Settings owns provider keys, cache/default save paths, theme/font, and primary/muted text colors. About shows the ssgen logo, version `0.4.24`, fork attribution, repo links, and a concise app description.
+- Remaining previous-spec items folded into this pass: isometric sandbox-only player scale, cached character candidate browsing/import, saved custom style rename/edit, outline icon replacement for preview actions, topbar process chevrons, and removal of Mac shortcut labels from top-right buttons.
+
+## Annotation Follow-Up Update
+
+Established for the browser annotation cleanup:
+
+- Budget UI is provider-aware: FAL keeps credit lookup, while OpenAI/GPT uses visible cost estimates with manual budget fallback because no app-local live OpenAI credit feed is available.
+- Export is a first-class workflow stage after Sandbox. The top chevron and all Export buttons open one export modal for frames, source sheets, cut-outs, settings JSON, zip bundling, tweak metadata, and preferred save-location display.
+- Exported frames are processed rather than raw-downloaded: each frame is alpha-trimmed, scaled with sandbox action/player scale adjustments, fit within a safe 448px content area, and centered on a 512x512 transparent PNG for consistent anchors.
+- Sprite sheet review uses generated placeholders instead of sample fallback art, compact action/direction tabs, selected-regen highlighting, and clearer initial-batch versus regen progress labels.
+- Completion alerts are non-modal overlays with optional Web Audio feedback and persistent alert/sound toggles in Settings.
+- Pipeline console can dock to the bottom strip and restore without losing log state.
+- Sandbox controls own viewport presets, map scale, player scale, shadow controls, background upload/color/day-night controls, and generate-background placement.

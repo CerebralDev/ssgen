@@ -8,6 +8,8 @@ The app is a Next.js app with most orchestration in `app/page.tsx`.
 
 - `app/page.tsx`: stage state, generation queue, local persistence, extraction, export, inspector, topbar, sandbox controls.
 - `app/lib/generate-image.ts`: fal/OpenAI image-generation adapter.
+- `app/lib/provider-config.ts`: provider/model registry and selection normalization.
+- `app/lib/runtime-credentials.ts`: server-memory runtime API key store with environment fallback.
 - `app/api/generate-character/route.ts`: character generation and image-to-style conversion.
 - `app/api/generate-sprite-sheet/route.ts`: sprite prompt templates, reference routing, movement guidance injection.
 - `app/api/generate-background/route.ts`: side-scroller parallax and isometric map generation.
@@ -56,11 +58,33 @@ Use these prompt categories:
 - Background guidance: scene/background generation only. Inject into side-scroller and isometric map prompts.
 - Regeneration guidance: selected retry only; append to motion guidance for sprite regenerations.
 
+## Provider Routing
+
+Generation requests should send both `provider` and `imageModel`. Routes normalize old `imageModel`-only payloads to `provider: "fal"` for compatibility.
+
+- `provider: "fal"` uses `@fal-ai/client` with either a runtime FAL key from Settings or `FAL_KEY`.
+- `provider: "openai"` uses the direct OpenAI Image API with either a runtime OpenAI key from Settings or `OPENAI_API_KEY`.
+- Cached local image references may be sent back through generation routes. The shared adapter converts local cache references to provider-usable image inputs.
+- Background removal remains FAL/Bria-owned and therefore requires a FAL key even when generation provider is OpenAI.
+
+Runtime keys are intentionally not persisted to browser storage or repo files. Settings can show masked key status, but secrets live only in the running server process.
+
 ## Export Settings
 
 Export should include both export-relevant scale controls and sandbox-only controls with clear names:
 
 - `sideScrollerScales` and `isometricScales`: frame/playback scale values that downstream engines may need.
-- `sandboxPlayerScale`: play-area-only multiplier, not intended to alter exported frame pixel data.
+- `sandboxPlayerScale`: play-area-only multiplier, and also the multiplier used by the normalized frame export pass so exported frames match the accepted sandbox size.
 - `shadowSettings`, `sandboxLighting`, `backgroundTestSettings`: playtest metadata only.
 
+Export is modal-driven. Topbar Export, sandbox Export buttons, and the Export process chevron should call the same modal and then package selected frames, source sheets, cut-outs, and settings into a client-side ZIP when requested.
+
+Frame files are normalized during export. The client trims each extracted frame to its alpha/content bounds, applies action-specific scale settings plus `sandboxPlayerScale`, uses one shared base scale so the largest effective frame fits within a 448px safe area, and centers every result on a 512x512 transparent canvas.
+
+## Annotation Polish
+
+- Budget labels must follow the active provider. FAL may show live credit data; OpenAI should show GPT estimates/manual budget unless a supported billing endpoint is added.
+- Sprite editor placeholders must not use sample asset art. Real generated URLs should be the only images rendered in sheet editing and fallback preview areas.
+- Sprite generation progress carries a run kind (`initial`, `regen`, `resume`) so the console can distinguish first batches from selected regeneration.
+- Completion alerts are non-modal, locally persisted, and optional; sound is generated with Web Audio rather than shipped as a binary asset.
+- The sandbox canvas should preserve its logical aspect ratio inside user-selected viewport presets. Scale sliders affect playtest rendering only unless explicitly exported as metadata.

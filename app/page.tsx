@@ -2,7 +2,45 @@
 
 import { useState, useRef, useEffect, useCallback, lazy, Suspense } from "react";
 import type { CSSProperties } from "react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Bell,
+  BellOff,
+  ChevronRight,
+  Eye,
+  FolderOpen,
+  Image as ImageIcon,
+  KeyRound,
+  Maximize2,
+  Minimize2,
+  Package,
+  Settings,
+  Sparkles,
+  Upload,
+  Volume2,
+  VolumeX,
+  X,
+  Info,
+  Download,
+  Play,
+  Palette,
+  Trash2,
+  RotateCcw,
+} from "lucide-react";
 import { VISUAL_STYLES, type VisualStyleId } from "./lib/visual-styles";
+import {
+  MODEL_OPTIONS,
+  PROVIDER_OPTIONS,
+  defaultModelForProvider,
+  getModelLabel,
+  supportsQuality,
+  type GptImageQuality,
+  type ImageModel,
+  type ProviderId,
+} from "./lib/provider-config";
 
 // Dynamically import sandbox components to avoid SSR issues
 const PixiSandbox = lazy(() => import("./components/PixiSandbox"));
@@ -50,9 +88,8 @@ const FalSpinner = ({ size = 48 }: { size?: number }) => (
 
 type Step = 1 | 2 | 3 | 4 | 5 | 6;
 type StageId = "character" | "sprites" | "bg-remove" | "frames" | "preview" | "sandbox";
+type ProcessStageId = StageId | "export";
 type GameMode = "side-scroller" | "isometric";
-type ImageModel = "nano-banana-pro" | "gpt-image-2";
-type GptImageQuality = "low" | "medium" | "high";
 type CharacterGenerationSize = "512" | "768" | "1024";
 type SpriteGenerationSize = "standard" | "large";
 type IsoMovementMode = "4-way" | "8-way";
@@ -61,9 +98,12 @@ type IsoDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
 type StyleViewMode = "list" | "tiles";
 type ThemeId = "phosphor" | "amber" | "cyan" | "graphite" | "noir" | "contrast";
 type FontId = "geist" | "inter" | "ibm-plex" | "space-grotesk" | "outfit" | "work-sans" | "manrope" | "jetbrains" | "roboto-mono" | "system";
-type BudgetSource = "manual" | "fal";
+type BudgetSource = "manual" | "fal" | "openai";
 type PipelineLogLevel = "info" | "success" | "warn" | "error";
 type PipelineStatus = "idle" | "running" | "complete" | "error";
+type SpriteGenerationRunKind = "initial" | "regen" | "resume";
+type SandboxViewportPreset = "fit" | "square" | "landscape" | "wide" | "portrait-768" | "landscape-1024" | "custom";
+type SandboxBackgroundMode = "default" | "custom";
 
 interface BoundingBox {
   x: number;
@@ -85,6 +125,13 @@ interface Frame {
 interface ZipFile {
   name: string;
   data: Uint8Array;
+}
+
+interface ExportFrameGroup {
+  prefix: string;
+  frames: Frame[];
+  flipX: boolean;
+  scaleMultiplier: number;
 }
 
 interface IsoSprite {
@@ -119,6 +166,7 @@ interface SpriteGenerationProgress {
   completed: number;
   currentLabel: string | null;
   completedLabels: string[];
+  runKind: SpriteGenerationRunKind;
 }
 
 interface FloatingPreview {
@@ -137,6 +185,7 @@ interface CancelledGenerationSummary {
 
 interface CostEstimate {
   source: string;
+  provider?: ProviderId;
   model: string;
   imageCount: number;
   perImage: number;
@@ -147,6 +196,12 @@ interface CostEstimate {
 interface CacheInfo {
   dir: string;
   files: { name: string; relativePath: string; size: number; modifiedAt: string }[];
+}
+
+interface ProviderKeyStatus {
+  configured: boolean;
+  source: "runtime" | "env" | "missing";
+  masked: string | null;
 }
 
 interface FalBillingInfo {
@@ -176,6 +231,7 @@ interface SavedCustomStyle {
 interface GenerationTiming {
   id: string;
   stage: "character" | "sprite" | "background";
+  provider?: ProviderId;
   model: ImageModel;
   quality: string;
   size: string;
@@ -196,6 +252,8 @@ interface SheetGridState {
 interface ShadowSettings {
   width: number;
   height: number;
+  scale: number;
+  offsetX: number;
   opacity: number;
   offsetY: number;
 }
@@ -206,13 +264,51 @@ interface SandboxColorSettings {
   night: boolean;
 }
 
+interface CompletionNotice {
+  id: number;
+  title: string;
+  detail: string;
+}
+
+interface SandboxBackgroundAsset {
+  id: string;
+  label: string;
+  source: "generated" | "uploaded";
+  mode: "image" | "layers";
+  previewUrl: string;
+  url?: string;
+  layers?: {
+    layer1Url: string | null;
+    layer2Url: string | null;
+    layer3Url: string | null;
+  };
+  createdAt: string;
+}
+
+interface ExportOptions {
+  frames: boolean;
+  sheets: boolean;
+  cutouts: boolean;
+  settings: boolean;
+  zip: boolean;
+  includeTweaks: boolean;
+}
+
 const STORAGE_KEYS = {
   savedStyles: "ssgen.savedCustomStyles.v1",
   timing: "ssgen.generationTiming.v1",
-  apiKeyNote: "ssgen.falApiKeyNote.v1",
+  imageProvider: "ssgen.imageProvider.v1",
   defaultSaveLocation: "ssgen.defaultSaveLocation.v1",
   fontScale: "ssgen.fontScale",
-  fontColor: "ssgen.fontColor",
+  primaryFontColor: "ssgen.primaryFontColor",
+  mutedFontColor: "ssgen.mutedFontColor",
+  completionAlerts: "ssgen.completionAlerts",
+  completionSound: "ssgen.completionSound",
+  pipelineDocked: "ssgen.pipelineDocked",
+  sandboxViewportPreset: "ssgen.sandboxViewportPreset",
+  sandboxViewportWidth: "ssgen.sandboxViewportWidth",
+  sandboxViewportHeight: "ssgen.sandboxViewportHeight",
+  sandboxBackgroundMode: "ssgen.sandboxBackgroundMode",
 };
 
 const CHARACTER_SIZE_OPTIONS: Array<{ id: CharacterGenerationSize; label: string; detail: string }> = [
@@ -237,12 +333,36 @@ const SANDBOX_BACKGROUND_SWATCHES = [
   "#86b6d9",
 ];
 
+const NORMALIZED_FRAME_SIZE = 512;
+const NORMALIZED_FRAME_SAFE_SIZE = 448;
+
 const DEFAULT_SHADOW_SETTINGS: ShadowSettings = {
   width: 0.33,
   height: 6,
+  scale: 1,
+  offsetX: 0,
   opacity: 0.35,
   offsetY: 2,
 };
+
+const DEFAULT_EXPORT_OPTIONS: ExportOptions = {
+  frames: true,
+  sheets: true,
+  cutouts: true,
+  settings: true,
+  zip: true,
+  includeTweaks: true,
+};
+
+const SANDBOX_VIEWPORT_PRESETS: Array<{ id: SandboxViewportPreset; label: string; width: number | null; height: number | null }> = [
+  { id: "fit", label: "Fit", width: null, height: null },
+  { id: "square", label: "1:1", width: 900, height: 900 },
+  { id: "landscape", label: "4:3", width: 1024, height: 768 },
+  { id: "wide", label: "16:9", width: 1280, height: 720 },
+  { id: "portrait-768", label: "768x1024", width: 768, height: 1024 },
+  { id: "landscape-1024", label: "1024x768", width: 1024, height: 768 },
+  { id: "custom", label: "Custom", width: null, height: null },
+];
 
 const THEME_OPTIONS: Array<{ id: ThemeId; label: string; defaultFont: FontId }> = [
   { id: "phosphor", label: "Phosphor", defaultFont: "geist" },
@@ -585,6 +705,15 @@ function flipDataUrlHorizontal(dataUrl: string): Promise<string> {
   });
 }
 
+function loadDataUrlImage(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Could not load frame image"));
+    img.src = dataUrl;
+  });
+}
+
 export default function Home() {
   // Step management
   const [currentStep, setCurrentStep] = useState<Step>(1);
@@ -606,7 +735,8 @@ export default function Home() {
   const [fontId, setFontId] = useState<FontId>("geist");
   const [fontOverrideEnabled, setFontOverrideEnabled] = useState(false);
   const [fontScale, setFontScale] = useState(1);
-  const [fontColor, setFontColor] = useState("#f3f6ef");
+  const [primaryFontColor, setPrimaryFontColor] = useState("#f3f6ef");
+  const [mutedFontColor, setMutedFontColor] = useState("#9aa3a0");
   const [mainMenuOpen, setMainMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -614,9 +744,10 @@ export default function Home() {
   // Game mode: side-scroller or isometric
   const [gameMode, setGameMode] = useState<GameMode>("side-scroller");
 
-  // Image model: global selection applied to every generation call
+  // Image provider/model: global selection applied to every generation call
+  const [imageProvider, setImageProvider] = useState<ProviderId>("fal");
   const [imageModel, setImageModel] = useState<ImageModel>("nano-banana-pro");
-  // Quality tier for gpt-image-2 (ignored by nano-banana-pro)
+  // Quality tier for GPT Image models (ignored by nano-banana-pro)
   const [gptImageQuality, setGptImageQuality] = useState<GptImageQuality>("high");
   const [characterGenerationSize, setCharacterGenerationSize] = useState<CharacterGenerationSize>("1024");
   const [spriteGenerationSize, setSpriteGenerationSize] = useState<SpriteGenerationSize>("standard");
@@ -661,13 +792,31 @@ export default function Home() {
   const [pipelineLogs, setPipelineLogs] = useState<PipelineLogEntry[]>([]);
   const [pipelineAdvanceTarget, setPipelineAdvanceTarget] = useState<StageId | null>(null);
   const [autoScrollPipelineLog, setAutoScrollPipelineLog] = useState(true);
+  const [pipelineDocked, setPipelineDocked] = useState(false);
   const [uploadDragActive, setUploadDragActive] = useState(false);
   const [selectedIsoSpriteId, setSelectedIsoSpriteId] = useState<string | null>(null);
   const [sheetPreviewModal, setSheetPreviewModal] = useState<{ label: string; src: string } | null>(null);
-  const [falApiKeyNote, setFalApiKeyNote] = useState("");
   const [defaultSaveLocation, setDefaultSaveLocation] = useState("");
+  const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [exportOptions, setExportOptions] = useState<ExportOptions>(DEFAULT_EXPORT_OPTIONS);
+  const [backgroundPickerOpen, setBackgroundPickerOpen] = useState(false);
+  const [completionAlertsEnabled, setCompletionAlertsEnabled] = useState(true);
+  const [completionSoundEnabled, setCompletionSoundEnabled] = useState(true);
+  const [completionNotice, setCompletionNotice] = useState<CompletionNotice | null>(null);
+  const [providerKeys, setProviderKeys] = useState<Record<ProviderId, string>>({ fal: "", openai: "" });
+  const [providerKeyStatus, setProviderKeyStatus] = useState<Record<ProviderId, ProviderKeyStatus>>({
+    fal: { configured: false, source: "missing", masked: null },
+    openai: { configured: false, source: "missing", masked: null },
+  });
+  const [providerKeyMessage, setProviderKeyMessage] = useState("");
+  const [cachedGalleryOpen, setCachedGalleryOpen] = useState(false);
+  const [editingSavedStyleId, setEditingSavedStyleId] = useState<string | null>(null);
   const selectedVisualStyles = VISUAL_STYLES.filter((style) => selectedVisualStyleIds.includes(style.id));
   const pinnedCustomStyles = savedCustomStyles.filter((style) => style.addToStyleList);
+  const activeProviderOption = PROVIDER_OPTIONS.find((provider) => provider.id === imageProvider) || PROVIDER_OPTIONS[0];
+  const activeModelOptions = MODEL_OPTIONS[imageProvider];
+  const modelSupportsQuality = supportsQuality(imageProvider, imageModel);
+  const selectedProviderModelLabel = getModelLabel(imageProvider, imageModel);
   const motionGuidanceForRequest = motionGuidanceEnabled && promptEnhancement.trim() ? promptEnhancement.trim() : "";
   const characterTimingEstimate = averageTiming("character", characterGenerationSize);
   const spriteTimingEstimate = averageTiming("sprite", spriteGenerationSize);
@@ -709,8 +858,11 @@ export default function Home() {
   const [customBgLayerOffsets, setCustomBgLayerOffsets] = useState<[number, number, number]>([0, 0, 0]);
   const [backgroundPromptGuidance, setBackgroundPromptGuidance] = useState("");
   const [uploadedBackgroundUrl, setUploadedBackgroundUrl] = useState<string | null>(null);
+  const [sandboxBackgroundAssets, setSandboxBackgroundAssets] = useState<SandboxBackgroundAsset[]>([]);
   const [sandboxPlayerScale, setSandboxPlayerScale] = useState(1);
   const [shadowSettings, setShadowSettings] = useState<ShadowSettings>(DEFAULT_SHADOW_SETTINGS);
+  const [sandboxViewportPreset, setSandboxViewportPreset] = useState<SandboxViewportPreset>("fit");
+  const [sandboxViewportSize, setSandboxViewportSize] = useState({ width: 1024, height: 768 });
   const [sandboxColorSettings, setSandboxColorSettings] = useState<SandboxColorSettings>({
     color: SANDBOX_BACKGROUND_SWATCHES[0],
     tone: 0,
@@ -795,7 +947,7 @@ export default function Home() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   // Step 6: Sandbox
-  const [backgroundMode, setBackgroundMode] = useState<"default" | "custom">("default");
+  const [backgroundMode, setBackgroundMode] = useState<SandboxBackgroundMode>("default");
   const [customBackgroundLayers, setCustomBackgroundLayers] = useState<{
     layer1Url: string | null;
     layer2Url: string | null;
@@ -869,7 +1021,7 @@ export default function Home() {
     const savedBudget = Number(window.localStorage.getItem("ssgen.manualBudget"));
     if (Number.isFinite(savedBudget) && savedBudget > 0) setManualBudget(savedBudget);
     const savedBudgetSource = window.localStorage.getItem("ssgen.budgetSource");
-    if (savedBudgetSource === "manual" || savedBudgetSource === "fal") setBudgetSource(savedBudgetSource);
+    if (savedBudgetSource === "manual" || savedBudgetSource === "fal" || savedBudgetSource === "openai") setBudgetSource(savedBudgetSource);
 
     const savedTheme = window.localStorage.getItem("ssgen.theme");
     if (THEME_OPTIONS.some((theme) => theme.id === savedTheme)) setThemeId(savedTheme as ThemeId);
@@ -878,12 +1030,33 @@ export default function Home() {
     setFontOverrideEnabled(window.localStorage.getItem("ssgen.fontOverride") === "true");
     const savedFontScale = Number(window.localStorage.getItem(STORAGE_KEYS.fontScale));
     if (Number.isFinite(savedFontScale) && savedFontScale >= 0.85 && savedFontScale <= 1.35) setFontScale(savedFontScale);
-    const savedFontColor = window.localStorage.getItem(STORAGE_KEYS.fontColor);
-    if (savedFontColor) setFontColor(savedFontColor);
-    const savedApiKeyNote = window.localStorage.getItem(STORAGE_KEYS.apiKeyNote);
-    if (savedApiKeyNote) setFalApiKeyNote(savedApiKeyNote);
+    const savedPrimaryFontColor = window.localStorage.getItem(STORAGE_KEYS.primaryFontColor);
+    if (savedPrimaryFontColor) setPrimaryFontColor(savedPrimaryFontColor);
+    const savedMutedFontColor = window.localStorage.getItem(STORAGE_KEYS.mutedFontColor);
+    if (savedMutedFontColor) setMutedFontColor(savedMutedFontColor);
+    const savedProvider = window.localStorage.getItem(STORAGE_KEYS.imageProvider);
+    if (savedProvider === "fal" || savedProvider === "openai") {
+      setImageProvider(savedProvider);
+      const savedModel = window.localStorage.getItem("ssgen.imageModel.v1");
+      const model = MODEL_OPTIONS[savedProvider].some((option) => option.id === savedModel)
+        ? (savedModel as ImageModel)
+        : defaultModelForProvider(savedProvider);
+      setImageModel(model);
+    }
     const savedDefaultSaveLocation = window.localStorage.getItem(STORAGE_KEYS.defaultSaveLocation);
     if (savedDefaultSaveLocation) setDefaultSaveLocation(savedDefaultSaveLocation);
+    setCompletionAlertsEnabled(window.localStorage.getItem(STORAGE_KEYS.completionAlerts) !== "false");
+    setCompletionSoundEnabled(window.localStorage.getItem(STORAGE_KEYS.completionSound) !== "false");
+    setPipelineDocked(window.localStorage.getItem(STORAGE_KEYS.pipelineDocked) === "true");
+    const savedViewportPreset = window.localStorage.getItem(STORAGE_KEYS.sandboxViewportPreset);
+    if (SANDBOX_VIEWPORT_PRESETS.some((preset) => preset.id === savedViewportPreset)) setSandboxViewportPreset(savedViewportPreset as SandboxViewportPreset);
+    const savedViewportWidth = Number(window.localStorage.getItem(STORAGE_KEYS.sandboxViewportWidth));
+    const savedViewportHeight = Number(window.localStorage.getItem(STORAGE_KEYS.sandboxViewportHeight));
+    if (Number.isFinite(savedViewportWidth) && Number.isFinite(savedViewportHeight) && savedViewportWidth >= 320 && savedViewportHeight >= 240) {
+      setSandboxViewportSize({ width: savedViewportWidth, height: savedViewportHeight });
+    }
+    const savedBackgroundMode = window.localStorage.getItem(STORAGE_KEYS.sandboxBackgroundMode);
+    if (savedBackgroundMode === "default" || savedBackgroundMode === "custom") setBackgroundMode(savedBackgroundMode);
     const savedTimings = window.localStorage.getItem(STORAGE_KEYS.timing);
     if (savedTimings) {
       try {
@@ -945,16 +1118,53 @@ export default function Home() {
   }, [fontScale]);
 
   useEffect(() => {
-    window.localStorage.setItem(STORAGE_KEYS.fontColor, fontColor);
-  }, [fontColor]);
+    window.localStorage.setItem(STORAGE_KEYS.primaryFontColor, primaryFontColor);
+  }, [primaryFontColor]);
 
   useEffect(() => {
-    window.localStorage.setItem(STORAGE_KEYS.apiKeyNote, falApiKeyNote);
-  }, [falApiKeyNote]);
+    window.localStorage.setItem(STORAGE_KEYS.mutedFontColor, mutedFontColor);
+  }, [mutedFontColor]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.imageProvider, imageProvider);
+    window.localStorage.setItem("ssgen.imageModel.v1", imageModel);
+  }, [imageProvider, imageModel]);
+
+  useEffect(() => {
+    if (imageProvider === "openai" && budgetSource === "fal") {
+      setBudgetSource("openai");
+      setBudgetStatus("OpenAI credit data is not available here; using GPT estimates.");
+    }
+  }, [imageProvider, budgetSource]);
 
   useEffect(() => {
     window.localStorage.setItem(STORAGE_KEYS.defaultSaveLocation, defaultSaveLocation);
   }, [defaultSaveLocation]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.completionAlerts, String(completionAlertsEnabled));
+  }, [completionAlertsEnabled]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.completionSound, String(completionSoundEnabled));
+  }, [completionSoundEnabled]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.pipelineDocked, String(pipelineDocked));
+  }, [pipelineDocked]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.sandboxViewportPreset, sandboxViewportPreset);
+  }, [sandboxViewportPreset]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.sandboxViewportWidth, String(sandboxViewportSize.width));
+    window.localStorage.setItem(STORAGE_KEYS.sandboxViewportHeight, String(sandboxViewportSize.height));
+  }, [sandboxViewportSize]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.sandboxBackgroundMode, backgroundMode);
+  }, [backgroundMode]);
 
   useEffect(() => {
     window.localStorage.setItem(STORAGE_KEYS.savedStyles, JSON.stringify(savedCustomStyles));
@@ -1289,10 +1499,8 @@ export default function Home() {
   });
   const perImageEstimate = costEstimate?.perImage || 0;
   const priceLabel = costEstimate
-    ? `${costEstimate.model}${imageModel === "gpt-image-2" ? ` (${gptImageQuality})` : ""}`
-    : imageModel === "gpt-image-2"
-    ? `GPT-Image-2 (${gptImageQuality})`
-    : "Nano Banana Pro";
+    ? `${costEstimate.model}${modelSupportsQuality ? ` (${gptImageQuality})` : ""}`
+    : `${selectedProviderModelLabel}${modelSupportsQuality ? ` (${gptImageQuality})` : ""}`;
   const characterCandidateCount = Math.max(1, selectedVisualStyleIds.length);
   const characterCandidateCost = characterCandidateCount * perImageEstimate;
   const isoDirectionalGeneratedCount = isoMovementMode === "8-way" ? 5 : 3;
@@ -1328,17 +1536,32 @@ export default function Home() {
     refreshCacheInfo();
   }, [refreshCacheInfo]);
 
+  const refreshProviderKeyStatus = useCallback(async () => {
+    try {
+      const response = await fetch("/api/provider-keys");
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to read provider key status");
+      if (data.providers) setProviderKeyStatus(data.providers);
+    } catch (err) {
+      setProviderKeyMessage(err instanceof Error ? err.message : "Failed to read provider key status");
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshProviderKeyStatus();
+  }, [refreshProviderKeyStatus]);
+
   useEffect(() => {
     const imageCount = gameMode === "isometric" ? isoGeneratedCount : 4;
     fetch("/api/estimate-cost", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ imageModel, gptImageQuality, imageCount }),
+      body: JSON.stringify({ provider: imageProvider, imageModel, gptImageQuality, imageCount }),
     })
       .then((response) => response.json())
       .then((data) => setCostEstimate(data))
       .catch(() => setCostEstimate(null));
-  }, [gameMode, imageModel, gptImageQuality, isoGeneratedCount]);
+  }, [gameMode, imageProvider, imageModel, gptImageQuality, isoGeneratedCount]);
 
   const cacheImage = async (imageUrl: string, spriteId: string, stage: "generated" | "background-removed") => {
     try {
@@ -1349,6 +1572,7 @@ export default function Home() {
           action: "save",
           imageUrl,
           sessionId: generationSessionId,
+          provider: imageProvider,
           model: imageModel,
           spriteId,
           stage,
@@ -1405,6 +1629,39 @@ export default function Home() {
     ]);
   };
 
+  const playCompletionSound = useCallback(() => {
+    if (!completionSoundEnabled) return;
+    try {
+      const AudioContextCtor = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioContextCtor) return;
+      const ctx = new AudioContextCtor();
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.36);
+      gain.connect(ctx.destination);
+      [523.25, 783.99].forEach((frequency, index) => {
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(frequency, ctx.currentTime + index * 0.07);
+        osc.connect(gain);
+        osc.start(ctx.currentTime + index * 0.07);
+        osc.stop(ctx.currentTime + 0.32 + index * 0.05);
+      });
+      window.setTimeout(() => void ctx.close(), 600);
+    } catch {
+      // Audio feedback is optional.
+    }
+  }, [completionSoundEnabled]);
+
+  const showCompletionNotice = useCallback((title: string, detail = "Pipeline step finished") => {
+    if (!completionAlertsEnabled) return;
+    const id = Date.now();
+    setCompletionNotice({ id, title, detail });
+    playCompletionSound();
+    window.setTimeout(() => setCompletionNotice((current) => (current?.id === id ? null : current)), 2100);
+  }, [completionAlertsEnabled, playCompletionSound]);
+
   const formatDuration = (durationMs: number) => {
     if (!Number.isFinite(durationMs)) return "pending";
     return durationMs >= 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${Math.round(durationMs)}ms`;
@@ -1420,10 +1677,18 @@ export default function Home() {
   };
 
   function averageTiming(stage: GenerationTiming["stage"], size: string) {
+    const qualityKey = modelSupportsQuality ? gptImageQuality : "standard";
     const exact = generationTimings.filter(
-      (entry) => entry.stage === stage && entry.model === imageModel && entry.quality === (imageModel === "gpt-image-2" ? gptImageQuality : "standard") && entry.size === size
+      (entry) =>
+        entry.stage === stage &&
+        (entry.provider || "fal") === imageProvider &&
+        entry.model === imageModel &&
+        entry.quality === qualityKey &&
+        entry.size === size
     );
-    const broad = generationTimings.filter((entry) => entry.stage === stage && entry.model === imageModel);
+    const broad = generationTimings.filter(
+      (entry) => entry.stage === stage && (entry.provider || "fal") === imageProvider && entry.model === imageModel
+    );
     const rows = exact.length ? exact : broad;
     if (!rows.length) return null;
     return rows.reduce((sum, entry) => sum + entry.durationMs, 0) / rows.length;
@@ -1435,16 +1700,21 @@ export default function Home() {
       return;
     }
     const style: SavedCustomStyle = {
-      id: `custom-${Date.now()}`,
+      id: editingSavedStyleId || `custom-${Date.now()}`,
       title: customStyleTitle.trim() || `Custom style ${savedCustomStyles.length + 1}`,
       description: customStyleDescription.trim(),
       prompt: customVisualStyle.trim(),
       addToStyleList: customStyleAddToList,
       createdAt: new Date().toISOString(),
     };
-    setSavedCustomStyles((prev) => [style, ...prev]);
+    setSavedCustomStyles((prev) =>
+      editingSavedStyleId
+        ? prev.map((item) => (item.id === editingSavedStyleId ? { ...style, createdAt: item.createdAt } : item))
+        : [style, ...prev]
+    );
+    setEditingSavedStyleId(null);
     setError(null);
-    addPipelineLog("Custom style prompt saved", "success", style.title);
+    addPipelineLog(editingSavedStyleId ? "Custom style prompt updated" : "Custom style prompt saved", "success", style.title);
   };
 
   const loadCustomStylePrompt = (style: SavedCustomStyle) => {
@@ -1452,12 +1722,14 @@ export default function Home() {
     setCustomStyleDescription(style.description);
     setCustomVisualStyle(style.prompt);
     setCustomStyleAddToList(style.addToStyleList);
+    setEditingSavedStyleId(style.id);
     setSelectedVisualStyleIds((prev) => Array.from(new Set([...prev, "custom" as VisualStyleId])));
     setVisualStyleId("custom");
   };
 
   const removeSavedCustomStyle = (id: string) => {
     setSavedCustomStyles((prev) => prev.filter((style) => style.id !== id));
+    if (editingSavedStyleId === id) setEditingSavedStyleId(null);
   };
 
   const toggleGenerationSelection = (id: string) => {
@@ -1473,11 +1745,43 @@ export default function Home() {
     reader.onload = () => {
       const url = typeof reader.result === "string" ? reader.result : null;
       if (url) {
+        const asset: SandboxBackgroundAsset = {
+          id: `uploaded-${Date.now()}`,
+          label: file.name || "Uploaded background",
+          source: "uploaded",
+          mode: "image",
+          previewUrl: url,
+          url,
+          createdAt: new Date().toISOString(),
+        };
         setUploadedBackgroundUrl(url);
         setBackgroundMode("custom");
+        setSandboxBackgroundAssets((prev) => [asset, ...prev.filter((item) => item.id !== asset.id)].slice(0, 24));
       }
     };
     reader.readAsDataURL(file);
+  };
+
+  const addSandboxBackgroundAsset = (asset: SandboxBackgroundAsset) => {
+    setSandboxBackgroundAssets((prev) => [asset, ...prev.filter((item) => item.id !== asset.id)].slice(0, 24));
+  };
+
+  const selectSandboxBackground = (asset: SandboxBackgroundAsset) => {
+    if (asset.mode === "layers" && asset.layers) {
+      setCustomBackgroundLayers(asset.layers);
+      setUploadedBackgroundUrl(null);
+    } else if (asset.url) {
+      setUploadedBackgroundUrl(asset.url);
+      setCustomBackgroundLayers({ layer1Url: null, layer2Url: null, layer3Url: null });
+    }
+    setBackgroundMode("custom");
+    setBackgroundPickerOpen(false);
+  };
+
+  const clearSandboxBackgroundImage = () => {
+    setUploadedBackgroundUrl(null);
+    setCustomBackgroundLayers({ layer1Url: null, layer2Url: null, layer3Url: null });
+    setBackgroundMode("default");
   };
 
   const handleStyleReferenceUpload = (file?: File | null) => {
@@ -1494,6 +1798,7 @@ export default function Home() {
       version: 1,
       savedAt: new Date().toISOString(),
       gameMode,
+      imageProvider,
       imageModel,
       gptImageQuality,
       characterGenerationSize,
@@ -1512,7 +1817,8 @@ export default function Home() {
       fontId,
       fontOverrideEnabled,
       fontScale,
-      fontColor,
+      primaryFontColor,
+      mutedFontColor,
       defaultSaveLocation,
       sideScrollerScales,
       isometricScales,
@@ -1533,7 +1839,17 @@ export default function Home() {
       try {
         const payload = JSON.parse(String(reader.result || "{}"));
         if (payload.gameMode === "side-scroller" || payload.gameMode === "isometric") setGameMode(payload.gameMode);
-        if (payload.imageModel === "nano-banana-pro" || payload.imageModel === "gpt-image-2") setImageModel(payload.imageModel);
+        if (payload.imageProvider === "fal" || payload.imageProvider === "openai") {
+          setImageProvider(payload.imageProvider);
+          if (MODEL_OPTIONS[payload.imageProvider as ProviderId].some((option) => option.id === payload.imageModel)) {
+            setImageModel(payload.imageModel);
+          } else {
+            setImageModel(defaultModelForProvider(payload.imageProvider));
+          }
+        } else if (payload.imageModel === "nano-banana-pro" || payload.imageModel === "gpt-image-2") {
+          setImageProvider("fal");
+          setImageModel(payload.imageModel);
+        }
         if (payload.gptImageQuality === "low" || payload.gptImageQuality === "medium" || payload.gptImageQuality === "high") setGptImageQuality(payload.gptImageQuality);
         if (payload.characterGenerationSize === "512" || payload.characterGenerationSize === "768" || payload.characterGenerationSize === "1024") setCharacterGenerationSize(payload.characterGenerationSize);
         if (payload.spriteGenerationSize === "standard" || payload.spriteGenerationSize === "large") setSpriteGenerationSize(payload.spriteGenerationSize);
@@ -1551,7 +1867,9 @@ export default function Home() {
         if (FONT_OPTIONS.some((font) => font.id === payload.fontId)) setFontId(payload.fontId);
         if (typeof payload.fontOverrideEnabled === "boolean") setFontOverrideEnabled(payload.fontOverrideEnabled);
         if (typeof payload.fontScale === "number") setFontScale(Math.max(0.85, Math.min(1.35, payload.fontScale)));
-        if (typeof payload.fontColor === "string") setFontColor(payload.fontColor);
+        if (typeof payload.primaryFontColor === "string") setPrimaryFontColor(payload.primaryFontColor);
+        else if (typeof payload.fontColor === "string") setPrimaryFontColor(payload.fontColor);
+        if (typeof payload.mutedFontColor === "string") setMutedFontColor(payload.mutedFontColor);
         if (typeof payload.defaultSaveLocation === "string") setDefaultSaveLocation(payload.defaultSaveLocation);
         if (payload.sideScrollerScales) setSideScrollerScales((prev) => ({ ...prev, ...payload.sideScrollerScales }));
         if (payload.isometricScales) setIsometricScales((prev) => ({ ...prev, ...payload.isometricScales }));
@@ -1566,6 +1884,64 @@ export default function Home() {
       }
     };
     reader.readAsText(file);
+  };
+
+  const changeProvider = (provider: ProviderId) => {
+    setImageProvider(provider);
+    setImageModel(defaultModelForProvider(provider));
+    setBudgetSource(provider === "openai" ? "openai" : "manual");
+    setBudgetStatus(provider === "openai" ? "OpenAI billing lookup is not available here; showing GPT estimates." : null);
+  };
+
+  const saveProviderKey = async (provider: ProviderId) => {
+    setProviderKeyMessage("");
+    try {
+      const response = await fetch("/api/provider-keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, key: providerKeys[provider] }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to save provider key");
+      if (data.providers) setProviderKeyStatus(data.providers);
+      setProviderKeys((prev) => ({ ...prev, [provider]: "" }));
+      setProviderKeyMessage(`${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} key configured for this server session.`);
+    } catch (err) {
+      setProviderKeyMessage(err instanceof Error ? err.message : "Failed to save provider key");
+    }
+  };
+
+  const clearProviderKey = async (provider: ProviderId) => {
+    setProviderKeyMessage("");
+    try {
+      const response = await fetch("/api/provider-keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, action: "clear" }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to clear provider key");
+      if (data.providers) setProviderKeyStatus(data.providers);
+      setProviderKeyMessage(`${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} runtime key cleared.`);
+    } catch (err) {
+      setProviderKeyMessage(err instanceof Error ? err.message : "Failed to clear provider key");
+    }
+  };
+
+  const chooseDefaultSaveDirectory = async () => {
+    const picker = (window as typeof window & {
+      showDirectoryPicker?: () => Promise<{ name?: string }>;
+    }).showDirectoryPicker;
+    if (!picker) {
+      setCacheStatus("Directory picker is not available in this browser. Enter a path manually.");
+      return;
+    }
+    try {
+      const handle = await picker();
+      setDefaultSaveLocation(handle.name || "");
+    } catch {
+      // User cancelled the picker.
+    }
   };
 
   const beginPipelineActivity = (message: string) => {
@@ -1684,12 +2060,32 @@ export default function Home() {
     setError(null);
   };
 
-  const beginSpriteGenerationProgress = (labels: string[]) => {
+  const importCachedCandidate = (file: CacheInfo["files"][number]) => {
+    const imageUrl = `/api/cache/file?path=${encodeURIComponent(file.relativePath)}`;
+    const styleSlug = file.name.replace(/^character-/, "").replace(/\.[^.]+$/, "").replace(/-\d+$/, "");
+    const style = VISUAL_STYLES.find((item) => item.id === styleSlug);
+    const candidate: CharacterCandidate = {
+      styleId: style?.id || "custom",
+      styleLabel: style?.label || `Cached ${styleSlug || "character"}`,
+      imageUrl,
+      sourceImageUrl: imageUrl,
+    };
+    setCharacterCandidates((prev) => {
+      if (prev.some((item) => item.imageUrl === imageUrl)) return prev;
+      return [candidate, ...prev];
+    });
+    useCharacterCandidate(candidate);
+    setCachedGalleryOpen(false);
+    addPipelineLog("Cached candidate imported", "success", file.name);
+  };
+
+  const beginSpriteGenerationProgress = (labels: string[], runKind: SpriteGenerationRunKind = "initial") => {
     setSpriteGenerationProgress({
       total: labels.length,
       completed: 0,
       currentLabel: labels[0] || null,
       completedLabels: [],
+      runKind,
     });
   };
 
@@ -1791,7 +2187,7 @@ export default function Home() {
   }) => {
     const controller = new AbortController();
     spriteGenerationControllerRef.current = controller;
-    addPipelineLog(`POST /api/generate-sprite-sheet`, "info", `${label} . ${imageModel}`);
+    addPipelineLog(`POST /api/generate-sprite-sheet`, "info", `${label} . ${activeProviderOption.label} / ${selectedProviderModelLabel}`);
     const startedAt = performance.now();
     const response = await fetch("/api/generate-sprite-sheet", {
       method: "POST",
@@ -1801,6 +2197,7 @@ export default function Home() {
         characterImageUrl: characterImageUrlOverride || characterSourceImageUrl,
         type,
         referenceImageUrls,
+        provider: imageProvider,
         imageModel,
         gptImageQuality,
         generationSize: spriteGenerationSize,
@@ -1821,8 +2218,9 @@ export default function Home() {
     const elapsedMs = Number(data.elapsedMs) || performance.now() - startedAt;
     recordGenerationTiming({
       stage: "sprite",
+      provider: imageProvider,
       model: imageModel,
-      quality: imageModel === "gpt-image-2" ? gptImageQuality : "standard",
+      quality: modelSupportsQuality ? gptImageQuality : "standard",
       size: spriteGenerationSize,
       type,
       durationMs: elapsedMs,
@@ -1868,10 +2266,10 @@ export default function Home() {
         const style = VISUAL_STYLES.find((candidateStyle) => candidateStyle.id === styleId) || VISUAL_STYLES[0];
         const customStyleForRequest = style.id === "custom" ? customVisualStyle : "";
         const requestBody = characterInputMode === "image"
-          ? { imageUrl: inputImageUrl, prompt: characterPrompt || undefined, imageModel, gptImageQuality, generationSize: characterGenerationSize, visualStyleId: style.id, customVisualStyle: customStyleForRequest, styleSteering: styleSteeringPrompt, styleReferenceImageUrl: styleReferenceImageUrl.trim() || undefined }
-          : { prompt: characterPrompt, imageModel, gptImageQuality, generationSize: characterGenerationSize, visualStyleId: style.id, customVisualStyle: customStyleForRequest, styleSteering: styleSteeringPrompt, styleReferenceImageUrl: styleReferenceImageUrl.trim() || undefined };
+          ? { imageUrl: inputImageUrl, prompt: characterPrompt || undefined, provider: imageProvider, imageModel, gptImageQuality, generationSize: characterGenerationSize, visualStyleId: style.id, customVisualStyle: customStyleForRequest, styleSteering: styleSteeringPrompt, styleReferenceImageUrl: styleReferenceImageUrl.trim() || undefined }
+          : { prompt: characterPrompt, provider: imageProvider, imageModel, gptImageQuality, generationSize: characterGenerationSize, visualStyleId: style.id, customVisualStyle: customStyleForRequest, styleSteering: styleSteeringPrompt, styleReferenceImageUrl: styleReferenceImageUrl.trim() || undefined };
 
-        addPipelineLog(`POST /api/generate-character`, "info", `${style.label} . ${imageModel}`);
+        addPipelineLog(`POST /api/generate-character`, "info", `${style.label} . ${activeProviderOption.label} / ${selectedProviderModelLabel}`);
         const startedAt = performance.now();
         const response = await fetch("/api/generate-character", {
           method: "POST",
@@ -1890,8 +2288,9 @@ export default function Home() {
         const elapsedMs = Number(data.elapsedMs) || performance.now() - startedAt;
         recordGenerationTiming({
           stage: "character",
+          provider: imageProvider,
           model: imageModel,
-          quality: imageModel === "gpt-image-2" ? gptImageQuality : "standard",
+          quality: modelSupportsQuality ? gptImageQuality : "standard",
           size: characterGenerationSize,
           type: style.id,
           durationMs: elapsedMs,
@@ -1926,6 +2325,10 @@ export default function Home() {
         useCharacterCandidate(candidates[0]);
       }
       if (budgetSource === "fal") refreshFalBilling();
+      showCompletionNotice(
+        mode === "replace-one" ? "Character Regeneration Complete" : "Character Generation Complete",
+        `${candidates.length} candidate${candidates.length === 1 ? "" : "s"} ready`
+      );
       return candidates;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to generate character");
@@ -2073,6 +2476,7 @@ export default function Home() {
       setCurrentStep(2);
       addPipelineLog("Sprite sheets ready", "success", "Review the generated sheets before cut-out/background removal.");
       if (budgetSource === "fal") refreshFalBilling();
+      showCompletionNotice("Sprite Generation Complete", `${readySheetCount || requiredSheetCount} sheet${requiredSheetCount === 1 ? "" : "s"} ready`);
       return true;
     } catch (err) {
       if (isAbortLikeError(err) || spriteGenerationCancelledRef.current) {
@@ -2126,12 +2530,13 @@ export default function Home() {
         beginSpriteGenerationProgress([
           ...generatedSprites.map((sprite) => sprite.label),
           ...remainingSpecs.map((sprite) => sprite.label),
-        ]);
+        ], "resume");
         setSpriteGenerationProgress({
           total: generatedSprites.length + remainingSpecs.length,
           completed: generatedSprites.length,
           currentLabel: remainingSpecs[0]?.label || null,
           completedLabels: generatedSprites.map((sprite) => sprite.label),
+          runKind: "resume",
         });
         for (let index = 0; index < remainingSpecs.length; index += 1) {
           if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
@@ -2170,6 +2575,7 @@ export default function Home() {
           completed: Object.keys(existing).length,
           currentLabel: remaining[0] ? remaining[0][0].toUpperCase() + remaining[0].slice(1) : null,
           completedLabels: Object.keys(existing).map((key) => key[0].toUpperCase() + key.slice(1)),
+          runKind: "resume",
         });
         for (let index = 0; index < remaining.length; index += 1) {
           if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
@@ -2191,6 +2597,7 @@ export default function Home() {
       }
       setCompletedSteps((prev) => new Set([...Array.from(prev), 1]));
       setCurrentStep(2);
+      showCompletionNotice("Sprite Generation Complete", "Remaining sheets are ready");
     } catch (err) {
       if (isAbortLikeError(err) || spriteGenerationCancelledRef.current) {
         const completed = partialGeneratedSpritesRef.current.length || Object.keys(generatedSideResultsRef.current).length;
@@ -2225,7 +2632,10 @@ export default function Home() {
     }
     setError(null);
     setIsGeneratingSpriteSheet(true);
-    beginSpriteGenerationProgress(selectedIds);
+    beginSpriteGenerationProgress(
+      selectedIds.map((id) => gameMode === "isometric" ? isoSprites.find((sprite) => sprite.id === id)?.label || id : id[0].toUpperCase() + id.slice(1)),
+      "regen"
+    );
     try {
       const extraGuidance = mergeGuidance(motionGuidanceForRequest, regeneratePromptEnhancement);
       if (gameMode === "isometric") {
@@ -2255,7 +2665,8 @@ export default function Home() {
           );
           generated.push({ ...sprite, url: result.imageUrl, cachedUrl: result.cachedUrl });
           setIsoSprites(working);
-          advanceSpriteGenerationProgress(sprite.label, selectedIds[index + 1] || null);
+          const nextId = selectedIds[index + 1];
+          advanceSpriteGenerationProgress(sprite.label, nextId ? working.find((item) => item.id === nextId)?.label || nextId : null);
         }
       } else {
         for (let index = 0; index < selectedIds.length; index += 1) {
@@ -2274,11 +2685,13 @@ export default function Home() {
           if (type === "jump") setJumpSpriteSheetUrl(result.imageUrl);
           if (type === "attack") setAttackSpriteSheetUrl(result.imageUrl);
           if (type === "idle") setIdleSpriteSheetUrl(result.imageUrl);
-          advanceSpriteGenerationProgress(label, selectedIds[index + 1] || null);
+          const nextId = selectedIds[index + 1];
+          advanceSpriteGenerationProgress(label, nextId ? nextId[0].toUpperCase() + nextId.slice(1) : null);
         }
       }
       setSelectedGenerationIds([]);
       addPipelineLog("Selected sprite sheets regenerated", "success");
+      showCompletionNotice("Sprite Regeneration Complete", `${selectedIds.length} selected sheet${selectedIds.length === 1 ? "" : "s"} updated`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to regenerate selected sheets");
       addPipelineLog(err instanceof Error ? err.message : "Failed to regenerate selected sheets", "error");
@@ -2322,6 +2735,7 @@ export default function Home() {
         body: JSON.stringify({
           characterImageUrl: characterSourceImageUrl,
           type: getSpriteType(type),
+          provider: imageProvider,
           imageModel,
           gptImageQuality,
           referenceImageUrls: getSideScrollerReferenceUrls(type),
@@ -2371,6 +2785,7 @@ export default function Home() {
           characterImageUrl: characterSourceImageUrl,
           type: dir,
           referenceImageUrls: refUrls,
+          provider: imageProvider,
           imageModel,
           gptImageQuality,
           ...visualStyleRequest,
@@ -2405,6 +2820,7 @@ export default function Home() {
           characterImageUrl: characterSourceImageUrl,
           type: sprite.apiType,
           referenceImageUrls: getIsoReferenceUrls(sprite, isoSprites),
+          provider: imageProvider,
           imageModel,
           gptImageQuality,
           ...visualStyleRequest,
@@ -2503,6 +2919,7 @@ export default function Home() {
         setCurrentStep(3);
         addPipelineLog("Background removal complete", "success", `${generatedSprites.length} sprites cut out`);
         if (budgetSource === "fal") refreshFalBilling();
+        showCompletionNotice("Cut-out Complete", `${generatedSprites.length} sprite${generatedSprites.length === 1 ? "" : "s"} transparent`);
         return true;
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to remove background");
@@ -2564,6 +2981,7 @@ export default function Home() {
       setCurrentStep(3);
       addPipelineLog("Background removal complete", "success", "4 sheets cut out");
       if (budgetSource === "fal") refreshFalBilling();
+      showCompletionNotice("Cut-out Complete", "4 sheets transparent");
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to remove background");
@@ -2649,6 +3067,7 @@ export default function Home() {
       setCompletedSteps((prev) => new Set([...Array.from(prev), 2]));
       setCurrentStep(3);
       if (budgetSource === "fal") refreshFalBilling();
+      showCompletionNotice("Cut-out Complete", `${selectedIds.length} selected sheet${selectedIds.length === 1 ? "" : "s"} transparent`);
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to cut out selected sheets");
@@ -2673,6 +3092,7 @@ export default function Home() {
         body: JSON.stringify({
           characterImageUrl: characterSourceImageUrl,
           characterPrompt: characterPrompt || "game character",
+          provider: imageProvider,
           imageModel,
           gptImageQuality,
           generationSize: spriteGenerationSize,
@@ -2692,9 +3112,23 @@ export default function Home() {
         layer2Url: data.layer2Url,
         layer3Url: data.layer3Url,
       });
+      setUploadedBackgroundUrl(null);
       setBackgroundMode("custom");
+      addSandboxBackgroundAsset({
+        id: `generated-parallax-${Date.now()}`,
+        label: "Generated side-scroller background",
+        source: "generated",
+        mode: "layers",
+        previewUrl: data.layer1Url,
+        layers: {
+          layer1Url: data.layer1Url,
+          layer2Url: data.layer2Url,
+          layer3Url: data.layer3Url,
+        },
+        createdAt: new Date().toISOString(),
+      });
       const elapsedMs = Number(data.elapsedMs);
-      if (elapsedMs) recordGenerationTiming({ stage: "background", model: imageModel, quality: imageModel === "gpt-image-2" ? gptImageQuality : "standard", size: spriteGenerationSize, type: "side-scroller", durationMs: elapsedMs });
+      if (elapsedMs) recordGenerationTiming({ stage: "background", provider: imageProvider, model: imageModel, quality: modelSupportsQuality ? gptImageQuality : "standard", size: spriteGenerationSize, type: "side-scroller", durationMs: elapsedMs });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to generate background");
     } finally {
@@ -2716,6 +3150,7 @@ export default function Home() {
           characterImageUrl: characterSourceImageUrl,
           characterPrompt: characterPrompt || "game character",
           mode: "isometric",
+          provider: imageProvider,
           imageModel,
           gptImageQuality,
           generationSize: spriteGenerationSize,
@@ -2731,8 +3166,19 @@ export default function Home() {
       }
 
       setIsometricMapUrl(data.mapUrl);
+      setUploadedBackgroundUrl(data.mapUrl);
+      setBackgroundMode("custom");
+      addSandboxBackgroundAsset({
+        id: `generated-map-${Date.now()}`,
+        label: "Generated isometric map",
+        source: "generated",
+        mode: "image",
+        previewUrl: data.mapUrl,
+        url: data.mapUrl,
+        createdAt: new Date().toISOString(),
+      });
       const elapsedMs = Number(data.elapsedMs);
-      if (elapsedMs) recordGenerationTiming({ stage: "background", model: imageModel, quality: imageModel === "gpt-image-2" ? gptImageQuality : "standard", size: spriteGenerationSize, type: "isometric-map", durationMs: elapsedMs });
+      if (elapsedMs) recordGenerationTiming({ stage: "background", provider: imageProvider, model: imageModel, quality: modelSupportsQuality ? gptImageQuality : "standard", size: spriteGenerationSize, type: "isometric-map", durationMs: elapsedMs });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to generate isometric map");
     } finally {
@@ -2757,6 +3203,7 @@ export default function Home() {
           characterPrompt,
           regenerateLayer: layerNumber,
           existingLayers: customBackgroundLayers,
+          provider: imageProvider,
           imageModel,
           gptImageQuality,
           generationSize: spriteGenerationSize,
@@ -3194,6 +3641,19 @@ export default function Home() {
     window.setTimeout(() => URL.revokeObjectURL(href), 1000);
   };
 
+  const urlToZipFile = async (href: string | null, name: string, flipX = false): Promise<ZipFile | null> => {
+    if (!href) return null;
+    try {
+      const src = flipX ? await flipDataUrlHorizontal(href) : href;
+      if (src.startsWith("data:")) return { name, data: dataUrlToBytes(src) };
+      const response = await fetch(src);
+      if (!response.ok) return null;
+      return { name, data: new Uint8Array(await response.arrayBuffer()) };
+    } catch {
+      return null;
+    }
+  };
+
   const exportWalkSpriteSheet = () => {
     downloadImage(walkBgRemovedUrl, gameMode === "isometric" ? "walk-down-sprite-sheet.png" : "walk-sprite-sheet.png");
   };
@@ -3237,34 +3697,104 @@ export default function Home() {
     downloadImage(mirrored, `${sprite.id.toLowerCase()}-sprite-sheet.png`);
   };
 
-  const exportAllFrames = async () => {
-    const groups = gameMode === "isometric"
-      ? isoSprites.map((sprite) => [
-          `${sprite.action}/${sprite.direction.toLowerCase()}`,
-          sprite.frames,
-          Boolean(sprite.flipX),
-        ] as const)
-      : [
-          ["walk", walkExtractedFrames, false],
-          ["jump", jumpExtractedFrames, false],
-          ["attack", attackExtractedFrames, false],
-          ["idle", idleExtractedFrames, false],
-        ] as const;
+  const getIsometricExportScale = (sprite: IsoSprite) => {
+    if (sprite.action === "jump") return (isometricScales.jump || 1) * sandboxPlayerScale;
+    if (sprite.action === "idle") return (isometricScales.idle || 1) * sandboxPlayerScale;
+    if (sprite.action === "walk") {
+      if (sprite.direction === "S") return isometricScales.walkDown * sandboxPlayerScale;
+      if (sprite.direction === "N") return isometricScales.walkUp * sandboxPlayerScale;
+      if (sprite.direction === "SE" || sprite.direction === "SW") return isometricScales.walkDownRight * sandboxPlayerScale;
+      if (sprite.direction === "NE" || sprite.direction === "NW") return isometricScales.walkUpRight * sandboxPlayerScale;
+      return isometricScales.walkSide * sandboxPlayerScale;
+    }
+    if (sprite.direction === "S") return isometricScales.attackDown * sandboxPlayerScale;
+    if (sprite.direction === "N") return isometricScales.attackUp * sandboxPlayerScale;
+    if (sprite.direction === "SE" || sprite.direction === "SW") return isometricScales.attackDownRight * sandboxPlayerScale;
+    if (sprite.direction === "NE" || sprite.direction === "NW") return isometricScales.attackUpRight * sandboxPlayerScale;
+    return isometricScales.attackSide * sandboxPlayerScale;
+  };
+
+  const getFrameExportGroups = (): ExportFrameGroup[] => gameMode === "isometric"
+    ? isoSprites.map((sprite) => ({
+        prefix: `${sprite.action}/${sprite.direction.toLowerCase()}`,
+        frames: sprite.frames,
+        flipX: Boolean(sprite.flipX),
+        scaleMultiplier: getIsometricExportScale(sprite),
+      }))
+    : [
+        { prefix: "walk", frames: walkExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.walk * sandboxPlayerScale },
+        { prefix: "jump", frames: jumpExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.jump * sandboxPlayerScale },
+        { prefix: "attack", frames: attackExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.attack * sandboxPlayerScale },
+        { prefix: "idle", frames: idleExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.idle * sandboxPlayerScale },
+      ];
+
+  const getNormalizedExportBaseScale = (groups: ExportFrameGroup[]) => {
+    const maxEffectiveSize = groups.reduce((maxSize, group) => {
+      const groupScale = Math.max(0.01, group.scaleMultiplier);
+      const groupMax = group.frames.reduce((frameMax, frame) => {
+        const bounds = frame.contentBounds || { x: 0, y: 0, width: frame.width, height: frame.height };
+        return Math.max(frameMax, bounds.width * groupScale, bounds.height * groupScale);
+      }, 0);
+      return Math.max(maxSize, groupMax);
+    }, 0);
+    if (maxEffectiveSize <= 0) return 1;
+    return Math.min(1, NORMALIZED_FRAME_SAFE_SIZE / maxEffectiveSize);
+  };
+
+  const normalizeFrameForExport = async (frame: Frame, scaleMultiplier: number, baseScale: number, flipX: boolean) => {
+    const img = await loadDataUrlImage(frame.dataUrl);
+    const canvas = document.createElement("canvas");
+    canvas.width = NORMALIZED_FRAME_SIZE;
+    canvas.height = NORMALIZED_FRAME_SIZE;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Could not create normalized export canvas");
+    ctx.imageSmoothingEnabled = false;
+
+    const bounds = frame.contentBounds || { x: 0, y: 0, width: frame.width || img.width, height: frame.height || img.height };
+    const sourceX = Math.max(0, Math.min(bounds.x, img.width - 1));
+    const sourceY = Math.max(0, Math.min(bounds.y, img.height - 1));
+    const sourceWidth = Math.max(1, Math.min(bounds.width, img.width - sourceX));
+    const sourceHeight = Math.max(1, Math.min(bounds.height, img.height - sourceY));
+    const drawScale = Math.max(0.01, scaleMultiplier) * baseScale;
+    const drawWidth = Math.max(1, Math.round(sourceWidth * drawScale));
+    const drawHeight = Math.max(1, Math.round(sourceHeight * drawScale));
+    const drawX = Math.round((NORMALIZED_FRAME_SIZE - drawWidth) / 2);
+    const drawY = Math.round((NORMALIZED_FRAME_SIZE - drawHeight) / 2);
+
+    if (flipX) {
+      ctx.save();
+      ctx.translate(drawX + drawWidth, drawY);
+      ctx.scale(-1, 1);
+      ctx.drawImage(img, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, drawWidth, drawHeight);
+      ctx.restore();
+    } else {
+      ctx.drawImage(img, sourceX, sourceY, sourceWidth, sourceHeight, drawX, drawY, drawWidth, drawHeight);
+    }
+    return canvas.toDataURL("image/png");
+  };
+
+  const collectFrameExportFiles = async () => {
+    const groups = getFrameExportGroups();
+    const baseScale = getNormalizedExportBaseScale(groups);
 
     const files: ZipFile[] = [];
-    for (const [prefix, frames, flipX] of groups) {
+    for (const { prefix, frames, flipX, scaleMultiplier } of groups) {
       for (let index = 0; index < frames.length; index++) {
         const frame = frames[index];
         const frameNumber = String(index + 1).padStart(2, "0");
         const filePrefix = prefix.split("/").pop() || prefix;
-        const dataUrl = flipX ? await flipDataUrlHorizontal(frame.dataUrl) : frame.dataUrl;
+        const dataUrl = await normalizeFrameForExport(frame, scaleMultiplier, baseScale, flipX);
         files.push({
           name: `${prefix}/${filePrefix}-frame-${frameNumber}.png`,
           data: dataUrlToBytes(dataUrl),
         });
       }
     }
+    return files;
+  };
 
+  const exportAllFrames = async () => {
+    const files = await collectFrameExportFiles();
     if (files.length === 0) return;
     downloadBlob(
       createZipBlob(files),
@@ -3272,7 +3802,7 @@ export default function Home() {
     );
   };
 
-  const exportSettingsJson = () => {
+  const buildExportSettings = () => {
     const settings = {
       mode: gameMode,
       fps,
@@ -3285,7 +3815,17 @@ export default function Home() {
       shadowSettings,
       sandboxColorSettings,
       backgroundPromptGuidance,
+      frameExport: {
+        normalized: true,
+        size: NORMALIZED_FRAME_SIZE,
+        safeContentSize: NORMALIZED_FRAME_SAFE_SIZE,
+        anchor: "center",
+        trim: "alpha-bounds",
+        appliesSandboxPlayerScale: true,
+        appliesPlaytestActionScales: true,
+      },
       generation: {
+        imageProvider,
         imageModel,
         gptImageQuality,
         characterGenerationSize,
@@ -3301,10 +3841,78 @@ export default function Home() {
         idle: { cols: idleGridCols, rows: idleGridRows, x: idleVerticalDividers, y: idleHorizontalDividers },
       },
     };
+    if (!exportOptions.includeTweaks) {
+      return {
+        mode: settings.mode,
+        fps: settings.fps,
+        visualStyle: settings.visualStyle,
+        selectedVisualStyles: settings.selectedVisualStyles,
+        generation: settings.generation,
+        grid: settings.grid,
+      };
+    }
+    return settings;
+  };
+
+  const exportSettingsJson = () => {
+    const settings = buildExportSettings();
     downloadBlob(
       new Blob([JSON.stringify(settings, null, 2)], { type: "application/json" }),
       "ssgen-export-settings.json"
     );
+  };
+
+  const collectSheetExportFiles = async (mode: "source" | "cutout") => {
+    const files: ZipFile[] = [];
+    if (gameMode === "isometric") {
+      for (const sprite of isoSprites) {
+        const src = mode === "cutout" ? sprite.bgRemovedUrl : sprite.url;
+        const file = await urlToZipFile(src, `${mode}/${sprite.id.toLowerCase()}-${mode === "cutout" ? "cutout" : "sprite-sheet"}.png`, Boolean(sprite.flipX));
+        if (file) files.push(file);
+      }
+      return files;
+    }
+    const sideSheets = [
+      ["walk", mode === "cutout" ? walkBgRemovedUrl : walkSpriteSheetUrl],
+      ["jump", mode === "cutout" ? jumpBgRemovedUrl : jumpSpriteSheetUrl],
+      ["attack", mode === "cutout" ? attackBgRemovedUrl : attackSpriteSheetUrl],
+      ["idle", mode === "cutout" ? idleBgRemovedUrl : idleSpriteSheetUrl],
+    ] as const;
+    for (const [name, src] of sideSheets) {
+      const file = await urlToZipFile(src, `${mode}/${name}-${mode === "cutout" ? "cutout" : "sprite-sheet"}.png`);
+      if (file) files.push(file);
+    }
+    return files;
+  };
+
+  const runExport = async () => {
+    const files: ZipFile[] = [];
+    if (exportOptions.frames) files.push(...await collectFrameExportFiles());
+    if (exportOptions.sheets) files.push(...await collectSheetExportFiles("source"));
+    if (exportOptions.cutouts) files.push(...await collectSheetExportFiles("cutout"));
+    if (exportOptions.settings) {
+      files.push({
+        name: "ssgen-export-settings.json",
+        data: textEncoder.encode(JSON.stringify(buildExportSettings(), null, 2)),
+      });
+    }
+
+    if (files.length === 0) {
+      setError("No exportable files match the selected export options.");
+      return;
+    }
+
+    if (exportOptions.zip || files.length > 1) {
+      downloadBlob(createZipBlob(files), gameMode === "isometric" ? "ssgen-isometric-export.zip" : "ssgen-export.zip");
+    } else {
+      const file = files[0];
+      const copy = new Uint8Array(file.data.length);
+      copy.set(file.data);
+      downloadBlob(new Blob([copy.buffer]), file.name.split("/").pop() || file.name);
+    }
+    setExportModalOpen(false);
+    setCompletedSteps((prev) => new Set([...Array.from(prev), 7]));
+    addPipelineLog("Export prepared", "success", `${files.length} file${files.length === 1 ? "" : "s"}`);
   };
 
   const proceedToFrameExtraction = () => {
@@ -3321,6 +3929,14 @@ export default function Home() {
     setStageId(nextStage);
     setCurrentStep(STEP_FROM_STAGE[nextStage]);
     window.localStorage.setItem("ssgen.stage", nextStage);
+  };
+
+  const openProcessStage = (nextStage: ProcessStageId) => {
+    if (nextStage === "export") {
+      setExportModalOpen(true);
+      return;
+    }
+    selectStage(nextStage);
   };
 
   const toggleInspector = (id: string) => {
@@ -3402,12 +4018,13 @@ export default function Home() {
     { id: "frames" as StageId, name: "Frames", hint: "grid . tight bounds", icon: "grid", done: walkExtractedFrames.length > 0, meta: String(walkExtractedFrames.length || 0) },
     { id: "preview" as StageId, name: "Animation", hint: "fps & direction", icon: "play", done: walkExtractedFrames.length > 0, meta: `${fps}fps` },
     { id: "sandbox" as StageId, name: "Sandbox", hint: "playtest + map", icon: "gamepad", done: completedSteps.has(6), meta: gameMode === "isometric" ? "iso" : "2d" },
+    { id: "export" as ProcessStageId, name: "Export", hint: "zip + settings", icon: "download", done: completedSteps.has(7), meta: "zip" },
   ];
 
   const sheetMap = {
     walk: {
       label: getSheetLabel("walk"),
-      fallback: "/assets/walk-sprite-sheet.png",
+        fallback: null,
       url: walkBgRemovedUrl || walkSpriteSheetUrl,
       sheetUrl: walkSpriteSheetUrl,
       bgUrl: walkBgRemovedUrl,
@@ -3428,7 +4045,7 @@ export default function Home() {
     },
     jump: {
       label: getSheetLabel("jump"),
-      fallback: "/assets/jump-sprite-sheet.png",
+        fallback: null,
       url: jumpBgRemovedUrl || jumpSpriteSheetUrl,
       sheetUrl: jumpSpriteSheetUrl,
       bgUrl: jumpBgRemovedUrl,
@@ -3449,7 +4066,7 @@ export default function Home() {
     },
     attack: {
       label: getSheetLabel("attack"),
-      fallback: "/assets/attack-sprite-sheet.png",
+        fallback: null,
       url: attackBgRemovedUrl || attackSpriteSheetUrl,
       sheetUrl: attackSpriteSheetUrl,
       bgUrl: attackBgRemovedUrl,
@@ -3470,7 +4087,7 @@ export default function Home() {
     },
     idle: {
       label: getSheetLabel("idle"),
-      fallback: "/assets/walk-sprite-sheet.png",
+        fallback: null,
       url: idleBgRemovedUrl || idleSpriteSheetUrl,
       sheetUrl: idleSpriteSheetUrl,
       bgUrl: idleBgRemovedUrl,
@@ -3591,7 +4208,7 @@ export default function Home() {
   const activeSheetData = selectedIsoSprite
     ? {
         label: selectedIsoSprite.label,
-        fallback: sheetMap[selectedIsoSprite.action].fallback,
+        fallback: null,
         url: selectedIsoSprite.bgRemovedUrl || selectedIsoSprite.url,
         sheetUrl: selectedIsoSprite.url,
         bgUrl: selectedIsoSprite.bgRemovedUrl,
@@ -3671,6 +4288,23 @@ export default function Home() {
     if (isGeneratingSpriteSheet) return "queued";
     return "pending";
   };
+  const renderSheetActionIcon = (item: (typeof sheetPreviewItems)[number]) => {
+    if (item.action === "jump") return <ArrowUp size={14} />;
+    if (item.action === "attack") return <Sparkles size={14} />;
+    if (item.action === "idle") return <span className="sheet-idle-icon">I</span>;
+    const directionIcon = {
+      N: ArrowUp,
+      NE: ArrowUp,
+      E: ArrowRight,
+      SE: ArrowDown,
+      S: ArrowDown,
+      SW: ArrowDown,
+      W: ArrowLeft,
+      NW: ArrowUp,
+    }[item.direction as IsoDirection] || ArrowRight;
+    const DirectionIcon = directionIcon;
+    return <DirectionIcon size={14} />;
+  };
   const requiredSheetCount = gameMode === "isometric" ? Math.max(1, isoSpriteSpecs.length) : 4;
   const readySheetCount = gameMode === "isometric"
     ? isoSpriteSpecs.filter((sprite) => sprite.url).length
@@ -3687,19 +4321,31 @@ export default function Home() {
   const estimatedFullCost = perImageEstimate
     ? characterCandidateCost + (requiredSheetCount * perImageEstimate) + (requiredSheetCount * 0.02)
     : 0;
-  const budgetLimit = budgetSource === "fal" && typeof falBillingInfo?.availableCredits === "number"
+  const budgetLimit = imageProvider === "fal" && budgetSource === "fal" && typeof falBillingInfo?.availableCredits === "number"
     ? Math.max(0, falBillingInfo.availableCredits)
     : manualBudget;
+  const budgetProviderLabel = imageProvider === "openai"
+    ? "OpenAI GPT estimates"
+    : budgetSource === "fal"
+    ? "fal credits"
+    : "manual estimates";
+  const cutoutCostLabel = imageProvider === "openai" ? "FAL/Bria cut-outs" : "cut-outs";
+  const budgetNote = imageProvider === "openai"
+    ? "OpenAI credit data is not available here; using GPT estimates."
+    : budgetStatus;
   const activeTheme = THEME_OPTIONS.find((theme) => theme.id === themeId) || THEME_OPTIONS[0];
   const effectiveFontId = fontOverrideEnabled ? fontId : activeTheme.defaultFont;
   const cacheSize = cacheInfo?.files.reduce((sum, file) => sum + file.size, 0) ?? 0;
   const cacheSizeLabel = cacheSize > 1024 * 1024 ? `${(cacheSize / 1024 / 1024).toFixed(1)}mb` : `${Math.round(cacheSize / 1024)}kb`;
   const sessionShort = generationSessionId.replace("session-", "s-").slice(0, 12);
   const selectedCandidate = characterCandidates.find((candidate) => candidate.imageUrl === characterImageUrl);
+  const cachedCharacterFiles = (cacheInfo?.files || [])
+    .filter((file) => file.name.startsWith("character-") && file.relativePath.includes("/generated/"))
+    .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
   const cutoutCount = removedSheetCount;
   const pipelineBusy = isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg;
   const pipelineSummary = spriteGenerationProgress
-    ? `${spriteGenerationProgress.completed}/${spriteGenerationProgress.total} sprite requests complete`
+    ? `${spriteGenerationProgress.runKind === "regen" ? "Regen run" : spriteGenerationProgress.runKind === "resume" ? "Resume run" : "Initial batch"} . ${spriteGenerationProgress.completed}/${spriteGenerationProgress.total} sprite requests complete`
     : pipelineCurrent;
   const nextPipelineAction = !characterSourceImageUrl
     ? "Generate character"
@@ -3710,7 +4356,16 @@ export default function Home() {
     : totalFrames === 0
     ? "Review slices"
     : "Open sandbox";
-  const pipelineProgressItems = [
+  const exportReady = completedSteps.has(6) && totalFrames > 0;
+  const pipelineProgressItems: Array<{
+    label: string;
+    stageId: ProcessStageId;
+    detail: string;
+    status: "pending" | "partial" | "running" | "complete" | "ready";
+    completed: number;
+    total: number;
+    tooltip: string;
+  }> = [
     {
       label: "Character",
       stageId: "character" as StageId,
@@ -3746,6 +4401,33 @@ export default function Home() {
       completed: totalFrames ? 1 : 0,
       total: 1,
       tooltip: totalFrames ? `${totalFrames} frames are extracted from current slices.` : "Adjust the grid/slices, then extract frames.",
+    },
+    {
+      label: "Preview",
+      stageId: "preview" as StageId,
+      detail: totalFrames ? `${fps} fps` : "needs frames",
+      status: totalFrames ? "complete" : "pending",
+      completed: totalFrames ? 1 : 0,
+      total: 1,
+      tooltip: totalFrames ? "Animation preview is available." : "Extract frames before previewing animation.",
+    },
+    {
+      label: "Sandbox",
+      stageId: "sandbox" as StageId,
+      detail: completedSteps.has(6) ? "ready" : gameMode === "isometric" ? "map/playtest" : "playtest",
+      status: completedSteps.has(6) ? "complete" : "pending",
+      completed: completedSteps.has(6) ? 1 : 0,
+      total: 1,
+      tooltip: completedSteps.has(6) ? "Sandbox playtest is ready." : `Finish prior stages to enter sandbox. Estimated full run ${formatCost(estimatedFullCost)}.`,
+    },
+    {
+      label: "Export",
+      stageId: "export",
+      detail: completedSteps.has(7) ? "exported" : exportReady ? "ready" : "waiting",
+      status: completedSteps.has(7) ? "complete" : exportReady ? "ready" : "pending",
+      completed: completedSteps.has(7) || exportReady ? 1 : 0,
+      total: 1,
+      tooltip: exportReady ? "Open export settings for frames, sheets, cut-outs, settings, and zip options." : "Export unlocks after sandbox assets are ready.",
     },
   ];
 
@@ -3954,7 +4636,7 @@ export default function Home() {
                         onMouseLeave={hideFloatingPreview}
                         onClick={() => setStylePreview({ label: style.label, src })}
                       >
-                        eye
+                        <Eye size={15} />
                       </button>
                     )}
                   </div>
@@ -4004,6 +4686,27 @@ export default function Home() {
           <h2>Candidate gallery</h2>
           <span className="sub">Pick one to lock identity for the sheet pipeline</span>
         </div>
+        <div className="candidate-toolbar">
+          <button className="btn ghost" onClick={() => { refreshCacheInfo(); setCachedGalleryOpen((open) => !open); }}>
+            <FolderOpen size={15} /> Browse generated
+          </button>
+          <span className="field-note">{cachedCharacterFiles.length} cached character images</span>
+        </div>
+        {cachedGalleryOpen && (
+          <div className="cache-candidate-browser">
+            {cachedCharacterFiles.length ? cachedCharacterFiles.slice(0, 24).map((file) => {
+              const src = `/api/cache/file?path=${encodeURIComponent(file.relativePath)}`;
+              return (
+                <button key={file.relativePath} className="cache-candidate" onClick={() => importCachedCandidate(file)} title={file.relativePath}>
+                  <img src={src} alt={file.name} />
+                  <span>{file.name.replace(/\.[^.]+$/, "")}</span>
+                </button>
+              );
+            }) : (
+              <p className="field-note">No cached character candidates found yet.</p>
+            )}
+          </div>
+        )}
         <div className="char-candidates">
           {characterCandidates.map((candidate) => (
             <div
@@ -4022,7 +4725,7 @@ export default function Home() {
                   <b>{candidate.styleLabel}</b>
                   <span>
                     {candidate.width || 1024}x{candidate.height || 1024}
-                    {imageModel === "gpt-image-2" && characterGenerationSize !== "1024" ? ` . requested ${characterGenerationSize}` : ""}
+                    {modelSupportsQuality && characterGenerationSize !== "1024" ? ` . requested ${characterGenerationSize}` : ""}
                   </span>
                 </span>
               </button>
@@ -4078,17 +4781,22 @@ export default function Home() {
             return (
               <button
                 key={sprite.id}
-                className={`sheet-tab ${selectedIsoSpriteId === sprite.id ? "on" : ""} ${ready ? "ready" : ""}`}
+                className={`sheet-tab action-${sheet} ${selectedIsoSpriteId === sprite.id ? "on" : ""} ${ready ? "ready" : ""} ${selectedGenerationIds.includes(sprite.id) ? "regen-selected" : ""}`}
                 onClick={() => selectSheetPreviewItem(sprite)}
+                title={`${sprite.label} . ${status}`}
               >
-                <span className="pd" />{sprite.label}<span className="num">{status}</span>
+                <span className="sheet-tab-icon">{renderSheetActionIcon(sprite)}</span>
+                <span className="sheet-tab-label">{sprite.direction}</span>
+                <span className="num">{status}</span>
               </button>
             );
           })
         ) : (
           (["walk", "jump", "attack", "idle"] as const).map((sheet) => (
-            <button key={sheet} className={`sheet-tab ${activeSheet === sheet ? "on" : ""} ${sheetMap[sheet].sheetUrl ? "ready" : ""}`} onClick={() => setActiveSheet(sheet)}>
-              <span className="pd" />{sheetMap[sheet].label}<span className="num">{sheetMap[sheet].gridCols}x{sheetMap[sheet].gridRows}</span>
+            <button key={sheet} className={`sheet-tab action-${sheet} ${activeSheet === sheet ? "on" : ""} ${sheetMap[sheet].sheetUrl ? "ready" : ""} ${selectedGenerationIds.includes(sheet) ? "regen-selected" : ""}`} onClick={() => setActiveSheet(sheet)} title={`${sheetMap[sheet].label} . ${sheetMap[sheet].gridCols}x${sheetMap[sheet].gridRows}`}>
+              <span className="sheet-tab-icon">{renderSheetActionIcon({ id: sheet, label: sheetMap[sheet].label, action: sheet, direction: "S", url: sheetMap[sheet].sheetUrl, bgRemovedUrl: sheetMap[sheet].bgUrl, frames: sheetMap[sheet].frames })}</span>
+              <span className="sheet-tab-label">{sheetMap[sheet].label}</span>
+              <span className="num">{sheetMap[sheet].gridCols}x{sheetMap[sheet].gridRows}</span>
             </button>
           ))
         )}
@@ -4107,8 +4815,8 @@ export default function Home() {
               onChange={(event) => setRegeneratePromptEnhancement(event.target.value)}
               placeholder="Optional guidance for selected regeneration"
             />
-            <button className="btn" onClick={regenerateSelectedSprites} disabled={isGeneratingSpriteSheet || selectedGenerationIds.length === 0}>Regenerate selected</button>
-            <button className="btn" onClick={cutoutSelectedSprites} disabled={isGeneratingSpriteSheet || isRemovingBg || selectedGenerationIds.length === 0}>Cutout selected</button>
+            <button className={`btn ${selectedGenerationIds.length ? "primary" : ""}`} onClick={regenerateSelectedSprites} disabled={isGeneratingSpriteSheet || selectedGenerationIds.length === 0}>Regenerate selected</button>
+            <button className={`btn ${selectedGenerationIds.length ? "secondary-action" : ""}`} onClick={cutoutSelectedSprites} disabled={isGeneratingSpriteSheet || isRemovingBg || selectedGenerationIds.length === 0}>Cutout selected</button>
             {isGeneratingSpriteSheet && <button className="btn danger" onClick={() => setShowCancelGenerationConfirm(true)}>Cancel queue</button>}
             {cancelledGenerationSummary && (
               <>
@@ -4180,34 +4888,43 @@ export default function Home() {
           </div>
           <div className="sheet-frame">
             <div className="sheet-image-box">
-              <img
-                ref={activeSheetData.ref}
-                src={activeSheetData.url || activeSheetData.fallback}
-                alt={`${activeSheetData.label} sprite sheet`}
-                style={{ transform: selectedIsoSprite?.flipX ? "scaleX(-1)" : undefined }}
-                onLoad={(event) => {
-                  const image = event.currentTarget;
-                  const dims = { width: image.naturalWidth, height: image.naturalHeight };
-                  activeSheetData.setDimensions(dims);
-                  if (activeSheetData.dividersX.length === 0 && activeSheetData.dividersY.length === 0) {
-                    autoGridActiveSheet(dims);
-                  }
-                }}
-              />
-              <div className="sheet-overlay">
-                {activeSheetData.dividersX.map((pct, index) => (
-                  <div key={`x-${index}`} className="slice-control v" style={{ left: `${pct}%` }}>
-                    <button className="dline v" onMouseDown={(event) => activeSheetData.dragX(index, event)}><span /></button>
-                    <button className="slice-delete" title="Remove vertical slice" onClick={() => removeSliceAt("x", index)}>x</button>
+              {activeSheetData.url ? (
+                <>
+                  <img
+                    ref={activeSheetData.ref}
+                    src={activeSheetData.url}
+                    alt={`${activeSheetData.label} sprite sheet`}
+                    style={{ transform: selectedIsoSprite?.flipX ? "scaleX(-1)" : undefined }}
+                    onLoad={(event) => {
+                      const image = event.currentTarget;
+                      const dims = { width: image.naturalWidth, height: image.naturalHeight };
+                      activeSheetData.setDimensions(dims);
+                      if (activeSheetData.dividersX.length === 0 && activeSheetData.dividersY.length === 0) {
+                        autoGridActiveSheet(dims);
+                      }
+                    }}
+                  />
+                  <div className="sheet-overlay">
+                    {activeSheetData.dividersX.map((pct, index) => (
+                      <div key={`x-${index}`} className="slice-control v" style={{ left: `${pct}%` }}>
+                        <button className="dline v" onMouseDown={(event) => activeSheetData.dragX(index, event)}><span /></button>
+                        <button className="slice-delete" title="Remove vertical slice" onClick={() => removeSliceAt("x", index)}>x</button>
+                      </div>
+                    ))}
+                    {activeSheetData.dividersY.map((pct, index) => (
+                      <div key={`y-${index}`} className="slice-control h" style={{ top: `${pct}%` }}>
+                        <button className="dline h" onMouseDown={(event) => activeSheetData.dragY(index, event)}><span /></button>
+                        <button className="slice-delete" title="Remove horizontal slice" onClick={() => removeSliceAt("y", index)}>x</button>
+                      </div>
+                    ))}
                   </div>
-                ))}
-                {activeSheetData.dividersY.map((pct, index) => (
-                  <div key={`y-${index}`} className="slice-control h" style={{ top: `${pct}%` }}>
-                    <button className="dline h" onMouseDown={(event) => activeSheetData.dragY(index, event)}><span /></button>
-                    <button className="slice-delete" title="Remove horizontal slice" onClick={() => removeSliceAt("y", index)}>x</button>
-                  </div>
-                ))}
-              </div>
+                </>
+              ) : (
+                <div className="sheet-placeholder">
+                  <Package size={28} />
+                  <span>Generated sheet will appear here</span>
+                </div>
+              )}
             </div>
           </div>
           <div className="sheet-foot">
@@ -4233,7 +4950,7 @@ export default function Home() {
             {visibleFrame ? (
               <img className="preview-sprite" src={visibleFrame.dataUrl} alt="" style={{ transform: direction === "left" ? "scaleX(-1)" : undefined }} />
             ) : (
-              <img className="preview-sprite sheet-fallback" src={activeSheetData.url || activeSheetData.fallback} alt="" />
+              <div className="preview-placeholder"><Package size={24} /><span>No extracted frame yet</span></div>
             )}
           </div>
           <div className="preview-controls">
@@ -4258,49 +4975,102 @@ export default function Home() {
     </div>
   );
 
+  const activeViewportPreset = SANDBOX_VIEWPORT_PRESETS.find((preset) => preset.id === sandboxViewportPreset) || SANDBOX_VIEWPORT_PRESETS[0];
+  const viewportWidth = activeViewportPreset.width || sandboxViewportSize.width;
+  const viewportHeight = activeViewportPreset.height || sandboxViewportSize.height;
+  const sandboxViewportStyle = {
+    "--sandbox-viewport-w": `${viewportWidth}px`,
+    "--sandbox-viewport-h": `${viewportHeight}px`,
+    "--sandbox-viewport-ratio": `${viewportWidth} / ${viewportHeight}`,
+  } as CSSProperties;
+  const backgroundImageEnabled = backgroundMode === "custom";
+  const activeIsometricMapUrl = backgroundImageEnabled && uploadedBackgroundUrl ? uploadedBackgroundUrl : isometricMapUrl;
+  const transientBackgroundAssetCandidates: Array<SandboxBackgroundAsset | null> = [
+    customBackgroundLayers.layer1Url
+      ? {
+          id: "current-parallax-background",
+          label: "Current generated parallax",
+          source: "generated",
+          mode: "layers",
+          previewUrl: customBackgroundLayers.layer1Url,
+          layers: customBackgroundLayers,
+          createdAt: "current",
+        }
+      : null,
+    isometricMapUrl
+      ? {
+          id: "current-isometric-map",
+          label: "Current generated map",
+          source: "generated",
+          mode: "image",
+          previewUrl: isometricMapUrl,
+          url: isometricMapUrl,
+          createdAt: "current",
+        }
+      : null,
+  ];
+  const transientBackgroundAssets = transientBackgroundAssetCandidates.filter((asset): asset is SandboxBackgroundAsset => Boolean(asset));
+  const selectableBackgroundAssets = [
+    ...transientBackgroundAssets,
+    ...sandboxBackgroundAssets.filter((asset) => !transientBackgroundAssets.some((current) => current.previewUrl === asset.previewUrl)),
+  ];
+
   const renderSandboxStage = () => (
     <div className="sandbox-stage">
       <div className="sandbox-hud">
         <div className="hud-card">mode <b>{gameMode}</b> . action <b>{activeSheet}</b> . fps <b>{fps}</b></div>
-        <div className="hud-card keys"><span>A</span><span>D</span> walk . <span>W</span> jump . <span>J</span> attack</div>
+        <div className="hud-card keys"><span>A</span><span>D</span> walk . <span>W</span>/<span>Space</span> jump . <span>J</span> attack</div>
       </div>
-      <div className="sandbox-mount">
-        <Suspense fallback={<div className="full-loader"><span className="phos-loader big" /><p>loading sandbox</p></div>}>
-          {gameMode === "isometric" ? (
-            <IsometricSandbox
-              sprites={isoSprites}
-              movementMode={isoMovementMode}
-              fps={fps}
-              mapUrl={isometricMapUrl}
-              spriteScales={isometricScales}
-              mapScale={isometricMapScale}
-              walkDownFrames={walkExtractedFrames}
-              walkUpFrames={jumpExtractedFrames}
-              walkLeftFrames={attackExtractedFrames}
-              attackDownFrames={isoAttackDownFrames}
-              attackUpFrames={isoAttackUpFrames}
-              attackSideFrames={isoAttackSideFrames}
-              idleFrames={idleExtractedFrames.length ? idleExtractedFrames : isoIdleFrames}
-            />
-          ) : (
-            <PixiSandbox
-              walkFrames={walkExtractedFrames}
-              jumpFrames={jumpExtractedFrames}
-              attackFrames={attackExtractedFrames}
-              idleFrames={idleExtractedFrames}
-              fps={fps}
-              customBackgroundLayers={backgroundMode === "custom" ? customBackgroundLayers : undefined}
-              customBackgroundUrl={backgroundMode === "custom" ? uploadedBackgroundUrl : null}
-              spriteScales={sideScrollerScales}
-              customBgLayerOffsets={customBgLayerOffsets}
-              sandboxPlayerScale={sandboxPlayerScale}
-              shadowSettings={shadowSettings}
-              lightingSettings={sandboxColorSettings.night ? { enabled: true, color: "#07111f", intensity: 0.45 } : undefined}
-              backgroundColor={sandboxColorSettings.color}
-              backgroundTone={{ color: sandboxColorSettings.tone >= 0 ? "#ffffff" : "#000000", opacity: Math.min(0.65, Math.abs(sandboxColorSettings.tone)) }}
-            />
-          )}
-        </Suspense>
+      <div className={`sandbox-mount preset-${sandboxViewportPreset}`} style={sandboxViewportStyle}>
+        <div className="sandbox-canvas-shell">
+          <Suspense fallback={<div className="full-loader"><span className="phos-loader big" /><p>loading sandbox</p></div>}>
+            {gameMode === "isometric" ? (
+              <IsometricSandbox
+                sprites={isoSprites}
+                movementMode={isoMovementMode}
+                fps={fps}
+                mapUrl={activeIsometricMapUrl}
+                spriteScales={isometricScales}
+                mapScale={isometricMapScale}
+                sandboxPlayerScale={sandboxPlayerScale}
+                shadowSettings={shadowSettings}
+                backgroundImageEnabled={backgroundImageEnabled}
+                backgroundColor={sandboxColorSettings.color}
+                backgroundTone={{ color: sandboxColorSettings.tone >= 0 ? "#ffffff" : "#000000", opacity: Math.min(0.65, Math.abs(sandboxColorSettings.tone)) }}
+                night={sandboxColorSettings.night}
+                walkDownFrames={walkExtractedFrames}
+                walkUpFrames={jumpExtractedFrames}
+                walkLeftFrames={attackExtractedFrames}
+                attackDownFrames={isoAttackDownFrames}
+                attackUpFrames={isoAttackUpFrames}
+                attackSideFrames={isoAttackSideFrames}
+                idleFrames={idleExtractedFrames.length ? idleExtractedFrames : isoIdleFrames}
+              />
+            ) : (
+              <PixiSandbox
+                walkFrames={walkExtractedFrames}
+                jumpFrames={jumpExtractedFrames}
+                attackFrames={attackExtractedFrames}
+                idleFrames={idleExtractedFrames}
+                fps={fps}
+                customBackgroundLayers={backgroundImageEnabled ? customBackgroundLayers : undefined}
+                customBackgroundUrl={backgroundImageEnabled ? uploadedBackgroundUrl : null}
+                spriteScales={sideScrollerScales}
+                customBgLayerOffsets={customBgLayerOffsets}
+                sandboxPlayerScale={sandboxPlayerScale}
+                shadowSettings={shadowSettings}
+                backgroundImageEnabled={backgroundImageEnabled}
+                lightingSettings={sandboxColorSettings.night ? { enabled: true, color: "#07111f", intensity: 0.45 } : undefined}
+                backgroundColor={sandboxColorSettings.color}
+                backgroundTone={{ color: sandboxColorSettings.tone >= 0 ? "#ffffff" : "#000000", opacity: Math.min(0.65, Math.abs(sandboxColorSettings.tone)) }}
+              />
+            )}
+          </Suspense>
+        </div>
+        <div className="sandbox-overlay-actions">
+          <button className="btn primary" onClick={gameMode === "isometric" ? generateIsometricMap : generateBackground} disabled={isGeneratingBackground}>{isGeneratingBackground && <span className="phos-loader" />}Generate background</button>
+          <span className="fps-chip">{fps}fps</span>
+        </div>
       </div>
       <div className="sandbox-tools">
         <button className="btn" onClick={() => setIsPlaying(!isPlaying)}>{isPlaying ? "Pause" : "Play"}</button>
@@ -4326,6 +5096,7 @@ export default function Home() {
               {field("Attack up", slider(isometricScales.attackUp, 0.4, 2.5, 0.05, (value) => setIsometricScales((prev) => ({ ...prev, attackUp: value })), "x"))}
               {field("Attack side", slider(isometricScales.attackSide, 0.4, 2.5, 0.05, (value) => setIsometricScales((prev) => ({ ...prev, attackSide: value })), "x"))}
               {field("Map scale", slider(isometricMapScale, 0.5, 3, 0.05, setIsometricMapScale, "x"))}
+              {field("Player scale", slider(sandboxPlayerScale, 0.5, 2.5, 0.05, setSandboxPlayerScale, "x"), "play area only")}
             </>
           ) : (
             <>
@@ -4336,47 +5107,67 @@ export default function Home() {
               {field("Layer 1 offset", slider(customBgLayerOffsets[0], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [value, prev[1], prev[2]]), "px"))}
               {field("Layer 2 offset", slider(customBgLayerOffsets[1], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [prev[0], value, prev[2]]), "px"))}
               {field("Player scale", slider(sandboxPlayerScale, 0.5, 2.5, 0.05, setSandboxPlayerScale, "x"), "play area only")}
-              {field("Shadow width", slider(shadowSettings.width, 0.1, 1.2, 0.01, (value) => setShadowSettings((prev) => ({ ...prev, width: value })), "x"))}
-              {field("Shadow height", slider(shadowSettings.height, 2, 24, 1, (value) => setShadowSettings((prev) => ({ ...prev, height: value })), "px"))}
-              {field("Shadow opacity", slider(shadowSettings.opacity, 0, 0.8, 0.02, (value) => setShadowSettings((prev) => ({ ...prev, opacity: value })), ""))}
-              {field("Shadow distance", slider(shadowSettings.offsetY, -30, 40, 1, (value) => setShadowSettings((prev) => ({ ...prev, offsetY: value })), "px"))}
             </>
           )}
+          {field("Viewport", (
+            <div className="seg wrap">
+              {SANDBOX_VIEWPORT_PRESETS.map((preset) => <button key={preset.id} className={sandboxViewportPreset === preset.id ? "on" : ""} onClick={() => setSandboxViewportPreset(preset.id)}>{preset.label}</button>)}
+            </div>
+          ))}
+          {sandboxViewportPreset === "custom" && field("Viewport size", (
+            <div className="paired-inputs">
+              <input className="studio-input" type="number" min={320} value={sandboxViewportSize.width} onChange={(event) => setSandboxViewportSize((prev) => ({ ...prev, width: Math.max(320, Number(event.target.value) || prev.width) }))} />
+              <input className="studio-input" type="number" min={240} value={sandboxViewportSize.height} onChange={(event) => setSandboxViewportSize((prev) => ({ ...prev, height: Math.max(240, Number(event.target.value) || prev.height) }))} />
+            </div>
+          ), "px")}
+          {field("Shadow width", slider(shadowSettings.width, 0.1, 1.6, 0.01, (value) => setShadowSettings((prev) => ({ ...prev, width: value })), "x"))}
+          {field("Shadow height", slider(shadowSettings.height, 2, 34, 1, (value) => setShadowSettings((prev) => ({ ...prev, height: value })), "px"))}
+          {field("Shadow scale", slider(shadowSettings.scale, 0.4, 2.2, 0.05, (value) => setShadowSettings((prev) => ({ ...prev, scale: value })), "x"))}
+          {field("Shadow X", slider(shadowSettings.offsetX, -80, 80, 1, (value) => setShadowSettings((prev) => ({ ...prev, offsetX: value })), "px"))}
+          {field("Shadow Y", slider(shadowSettings.offsetY, -50, 60, 1, (value) => setShadowSettings((prev) => ({ ...prev, offsetY: value })), "px"))}
+          {field("Shadow opacity", slider(shadowSettings.opacity, 0, 0.8, 0.02, (value) => setShadowSettings((prev) => ({ ...prev, opacity: value })), ""))}
         </div>
-        {gameMode === "side-scroller" && (
-          <div className="sandbox-background-controls">
-            <div className="palette-row">
-              {SANDBOX_BACKGROUND_SWATCHES.map((color) => (
-                <button
-                  key={color}
-                  className={`swatch ${sandboxColorSettings.color === color ? "on" : ""}`}
-                  style={{ background: color }}
-                  title={color}
-                  onClick={() => setSandboxColorSettings((prev) => ({ ...prev, color }))}
-                />
-              ))}
-            </div>
-            <div className="button-row">
-              <button className={`btn ${sandboxColorSettings.night ? "primary" : "ghost"}`} onClick={() => setSandboxColorSettings((prev) => ({ ...prev, night: !prev.night }))}>{sandboxColorSettings.night ? "Night on" : "Day"}</button>
-              <button className="btn ghost" onClick={() => customBackgroundFileInputRef.current?.click()}>Upload background</button>
-              <input ref={customBackgroundFileInputRef} type="file" accept="image/*" hidden onChange={(event) => handleCustomBackgroundUpload(event.target.files?.[0])} />
-            </div>
-            {field("Background tone", slider(sandboxColorSettings.tone, -0.65, 0.65, 0.05, (value) => setSandboxColorSettings((prev) => ({ ...prev, tone: value })), ""))}
-            {field("Background prompt guidance", (
-              <textarea
-                className="studio-textarea compact"
-                value={backgroundPromptGuidance}
-                onChange={(event) => setBackgroundPromptGuidance(event.target.value)}
-                placeholder="Optional. Example: dusky pine forest with readable midground paths; avoid busy detail behind the character."
+        <div className="sandbox-background-controls">
+          <div className="palette-row">
+            {SANDBOX_BACKGROUND_SWATCHES.map((color) => (
+              <button
+                key={color}
+                className={`swatch ${sandboxColorSettings.color === color ? "on" : ""}`}
+                style={{ background: color }}
+                title={color}
+                onClick={() => setSandboxColorSettings((prev) => ({ ...prev, color }))}
               />
-            ), "background generation")}
+            ))}
+            <button
+              className={`icon-toggle background-source-toggle ${backgroundImageEnabled ? "on" : ""}`}
+              onClick={() => setBackgroundMode(backgroundImageEnabled ? "default" : "custom")}
+              title={backgroundImageEnabled ? "Using selected background image" : "Using solid background color"}
+            >
+              {backgroundImageEnabled ? <ImageIcon size={14} /> : <Palette size={14} />}
+              <span>{backgroundImageEnabled ? "Image" : "Color"}</span>
+            </button>
           </div>
-        )}
+          <div className="button-row">
+            <button className={`btn ${sandboxColorSettings.night ? "primary" : "ghost"}`} onClick={() => setSandboxColorSettings((prev) => ({ ...prev, night: !prev.night }))}>{sandboxColorSettings.night ? "Night on" : "Day"}</button>
+            <button className="btn ghost" onClick={() => setBackgroundPickerOpen(true)}><ImageIcon size={14} />Select background</button>
+            <button className="btn ghost" onClick={() => customBackgroundFileInputRef.current?.click()}><Upload size={14} />Upload background</button>
+            <button className="btn ghost" onClick={clearSandboxBackgroundImage}><RotateCcw size={14} />Clear image</button>
+            <input ref={customBackgroundFileInputRef} type="file" accept="image/*" hidden onChange={(event) => handleCustomBackgroundUpload(event.target.files?.[0])} />
+          </div>
+          {field("Background tone", slider(sandboxColorSettings.tone, -0.65, 0.65, 0.05, (value) => setSandboxColorSettings((prev) => ({ ...prev, tone: value })), ""))}
+          {field("Background prompt guidance", (
+            <textarea
+              className="studio-textarea compact"
+              value={backgroundPromptGuidance}
+              onChange={(event) => setBackgroundPromptGuidance(event.target.value)}
+              placeholder="Optional. Example: dusky pine forest with readable paths; avoid busy detail behind the character."
+            />
+          ), "background generation")}
+        </div>
         <div className="button-row export-row">
-          <button className="btn primary" onClick={exportAllFrames}>Export frames</button>
-          <button className="btn ghost" onClick={exportSettingsJson}>Export settings</button>
+          <button className="btn primary" onClick={() => setExportModalOpen(true)}>Export frames</button>
+          <button className="btn ghost" onClick={() => setExportModalOpen(true)}>Export settings</button>
           <button className="btn ghost" onClick={() => setTweaksOpen(true)}>Open tweaks panel</button>
-          <button className="btn ghost" onClick={gameMode === "isometric" ? generateIsometricMap : generateBackground} disabled={isGeneratingBackground}>{isGeneratingBackground && <span className="phos-loader" />}Generate background</button>
         </div>
       </section>
     </div>
@@ -4388,7 +5179,14 @@ export default function Home() {
     return renderSpriteStage();
   };
 
-  const renderPipelineConsole = () => (
+  const renderPipelineConsole = () => pipelineDocked ? (
+    <section className="pipeline-console docked">
+      <button className="dock-restore" onClick={() => setPipelineDocked(false)} title="Restore pipeline console">
+        <Maximize2 size={15} />
+        <span>{pipelineSummary}</span>
+      </button>
+    </section>
+  ) : (
     <section className={`pipeline-console ${pipelineStatus} ${pipelineBusy ? "busy" : ""}`}>
       <div className="console-top">
         <div>
@@ -4412,6 +5210,7 @@ export default function Home() {
               : `Advance to ${stages.find((stage) => stage.id === pipelineAdvanceTarget)?.name || "next step"}`}
           </button>
         )}
+        <button className="icon-btn mini" onClick={() => setPipelineDocked(true)} title="Dock pipeline console"><Minimize2 size={14} /></button>
       </div>
 
       <div className="pipeline-timeline" aria-label="Pipeline stage timeline">
@@ -4419,7 +5218,7 @@ export default function Home() {
           <button
             key={item.label}
             className={`timeline-node ${item.status}`}
-            onClick={() => selectStage(item.stageId)}
+            onClick={() => openProcessStage(item.stageId)}
             title={`${item.label}: ${item.tooltip}`}
           >
             <span>{item.label}</span>
@@ -4430,7 +5229,7 @@ export default function Home() {
 
       <div className="console-progress">
         {pipelineProgressItems.map((item) => (
-          <button key={item.label} className={`console-step ${item.status}`} onClick={() => selectStage(item.stageId)} title={item.tooltip}>
+          <button key={item.label} className={`console-step ${item.status}`} onClick={() => openProcessStage(item.stageId)} title={item.tooltip}>
             <i />
             <span>{item.label}</span>
             <em>{item.detail}</em>
@@ -4471,15 +5270,30 @@ export default function Home() {
 
   const renderInspector = () => (
     <aside className="inspect">
+      {gameMode === "isometric" && section("rig", "Isometric rig", (
+        <>
+          <div className="seg">
+            {(["4-way", "8-way"] as const).map((mode) => <button key={mode} className={isoMovementMode === mode ? "on" : ""} onClick={() => setIsoMovementMode(mode)}>{mode}</button>)}
+          </div>
+          {checkbox(isoIncludeJump, setIsoIncludeJump, "Include jump")}
+          {checkbox(isoIncludeAttack, setIsoIncludeAttack, "Include attack")}
+          {checkbox(isoIncludeIdle, setIsoIncludeIdle, "Include idle")}
+          <p className="field-note">Use Motion guidance below for movement steering. Map and player scale live in the sandbox controls.</p>
+        </>
+      ))}
       {section("generation", "Generation", (
         <>
+          {field("Provider", (
+            <select className="studio-input" value={imageProvider} onChange={(event) => changeProvider(event.target.value as ProviderId)}>
+              {PROVIDER_OPTIONS.map((provider) => <option key={provider.id} value={provider.id}>{provider.label}</option>)}
+            </select>
+          ), providerKeyStatus[imageProvider]?.configured ? providerKeyStatus[imageProvider].source : "key needed")}
           {field("Model", (
             <select className="studio-input" value={imageModel} onChange={(event) => setImageModel(event.target.value as ImageModel)}>
-              <option value="nano-banana-pro">Nano Banana Pro</option>
-              <option value="gpt-image-2">GPT Image 2</option>
+              {activeModelOptions.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
             </select>
           ), costEstimate ? `~${formatCost(costEstimate.perImage)}` : undefined)}
-          {imageModel === "gpt-image-2" && (
+          {modelSupportsQuality && (
             <div className="seg">
               {(["low", "medium", "high"] as const).map((quality) => <button key={quality} className={gptImageQuality === quality ? "on" : ""} onClick={() => setGptImageQuality(quality)}>{quality}</button>)}
             </div>
@@ -4489,8 +5303,8 @@ export default function Home() {
               {CHARACTER_SIZE_OPTIONS.map((option) => <button key={option.id} title={option.detail} className={characterGenerationSize === option.id ? "on" : ""} onClick={() => setCharacterGenerationSize(option.id)}>{option.label}</button>)}
             </div>
           ), characterTimingEstimate ? `avg ${formatDuration(characterTimingEstimate)}` : "pending runs")}
-          {imageModel === "gpt-image-2" && characterGenerationSize !== "1024" && (
-            <p className="field-note">GPT Image 2 can return a 1024 output even when a smaller draft size is requested; candidate cards show both actual and requested size.</p>
+          {modelSupportsQuality && characterGenerationSize !== "1024" && (
+            <p className="field-note">GPT Image models may return provider-constrained dimensions; candidate cards show actual size when available.</p>
           )}
           {field("Sheet size", (
             <div className="seg">
@@ -4569,7 +5383,8 @@ export default function Home() {
               ), selectedVisualStyleIds.includes("custom") ? "required" : undefined)}
               {checkbox(customStyleAddToList, setCustomStyleAddToList, "Add to style list")}
               <div className="button-row">
-                <button className="btn" onClick={saveCustomStylePrompt}>Save style prompt</button>
+                <button className="btn" onClick={saveCustomStylePrompt}>{editingSavedStyleId ? "Update style prompt" : "Save style prompt"}</button>
+                {editingSavedStyleId && <button className="btn ghost" onClick={() => setEditingSavedStyleId(null)}>Save as new</button>}
                 {savedCustomStyles.length > 0 && (
                   <select className="studio-input" onChange={(event) => {
                     const style = savedCustomStyles.find((item) => item.id === event.target.value);
@@ -4604,18 +5419,6 @@ export default function Home() {
           )}
         </>
       ))}
-      {gameMode === "isometric" && section("rig", "Isometric rig", (
-        <>
-          <div className="seg">
-            {(["4-way", "8-way"] as const).map((mode) => <button key={mode} className={isoMovementMode === mode ? "on" : ""} onClick={() => setIsoMovementMode(mode)}>{mode}</button>)}
-          </div>
-          {checkbox(isoIncludeJump, setIsoIncludeJump, "Include jump")}
-          {checkbox(isoIncludeAttack, setIsoIncludeAttack, "Include attack")}
-          {checkbox(isoIncludeIdle, setIsoIncludeIdle, "Include idle")}
-          <p className="field-note">Use Motion guidance in the Generation panel for side-scroller and isometric movement steering.</p>
-          {field("Map scale", slider(isometricMapScale, 0.5, 3, 0.05, setIsometricMapScale, "x"))}
-        </>
-      ))}
       {section("session", "Session", (
         <>
           <div className="session-readout">
@@ -4644,7 +5447,8 @@ export default function Home() {
       data-font={effectiveFontId}
       style={{
         "--app-font-scale": fontScale,
-        "--app-font-color": fontColor,
+        "--app-font-color": primaryFontColor,
+        "--app-muted-color": mutedFontColor,
       } as CSSProperties}
       ref={containerRef}
       onMouseMove={(event) => {
@@ -4663,7 +5467,7 @@ export default function Home() {
               <button onClick={() => { sessionFileInputRef.current?.click(); setMainMenuOpen(false); }}>Load session</button>
               <button onClick={() => { setSettingsOpen(true); setMainMenuOpen(false); }}>Settings</button>
               <button onClick={() => { setThemeOpen(true); setMainMenuOpen(false); }}>Theme</button>
-              <button onClick={() => { setHelpOpen(true); setMainMenuOpen(false); }}>Help / about</button>
+              <button onClick={() => { setHelpOpen(true); setMainMenuOpen(false); }}>About</button>
               <button onClick={() => { refreshCacheInfo(); setMainMenuOpen(false); }}>Refresh cache</button>
             </div>
           )}
@@ -4673,19 +5477,32 @@ export default function Home() {
           <button className={gameMode === "side-scroller" ? "on" : ""} onClick={() => setGameMode("side-scroller")}><span className="dot" />Side-scroller</button>
           <button className={gameMode === "isometric" ? "on" : ""} onClick={() => setGameMode("isometric")}><span className="dot" />Isometric . RPG</button>
         </div>
-        <div className="top-spacer" />
+        <nav className="top-process" aria-label="Process timeline">
+          {pipelineProgressItems.map((item, index) => (
+            <button
+              key={item.label}
+              className={`process-chevron ${item.status} ${stageId === item.stageId ? "current" : ""}`}
+              style={{ "--process-index": index } as CSSProperties}
+              onClick={() => openProcessStage(item.stageId)}
+              title={`${item.label}: ${item.tooltip} ${costEstimate ? `Approx next call ${formatCost(costEstimate.perImage)}.` : ""}`}
+            >
+              <span>{item.label}</span>
+              <ChevronRight size={13} />
+            </button>
+          ))}
+        </nav>
         <div className="top-metrics">
           <span><b>frames</b>{totalFrames || 32}</span>
           <span><b>sheets</b>{readySheetCount}/{requiredSheetCount}</span>
           <span><b>next call</b>{costEstimate ? `~${formatCost(costEstimate.perImage)}` : "~$0.08"}</span>
         </div>
-        <button className="btn ghost" onClick={() => setThemeOpen((open) => !open)}>Theme</button>
-        <button className="btn ghost" onClick={() => setSettingsOpen((open) => !open)}>Settings</button>
+        <button className="btn ghost" onClick={() => setThemeOpen((open) => !open)}><Palette size={15} />Theme</button>
+        <button className="btn ghost" onClick={() => setSettingsOpen((open) => !open)}><Settings size={15} />Settings</button>
         <button className="btn ghost" onClick={() => setTweaksOpen((open) => !open)}>Tweaks</button>
-        <button className="btn ghost" onClick={exportAllFrames}>Export <kbd>Cmd+E</kbd></button>
+        <button className="btn ghost" onClick={() => setExportModalOpen(true)}><Download size={15} />Export</button>
         <button className="btn primary" onClick={runPipeline} disabled={isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg}>
           {(isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg) && <span className="phos-loader" />}
-          {pipelineBusy ? "Running pipeline" : nextPipelineAction} <kbd>Cmd+Enter</kbd>
+          <Play size={15} />{pipelineBusy ? "Running pipeline" : nextPipelineAction}
         </button>
       </header>
 
@@ -4695,7 +5512,7 @@ export default function Home() {
           <div className="stage-list">
             <div className="pipeline-track" />
             {stages.map((stage, index) => (
-              <button key={stage.id} className={`stage ${stageId === stage.id ? "current" : ""} ${stage.done ? "done" : ""}`} onClick={() => selectStage(stage.id)}>
+              <button key={stage.id} className={`stage ${stageId === stage.id ? "current" : ""} ${stage.done ? "done" : ""} ${stage.id === "export" && exportReady ? "export-ready" : ""}`} onClick={() => openProcessStage(stage.id)}>
                 <span className="stage-num">{stage.done ? "✓" : String(index + 1).padStart(2, "0")}</span>
                 <span className="stage-body"><b>{stage.name}</b><em>{stage.hint}</em></span>
                 <span className="stage-meta">{stage.meta}</span>
@@ -4704,19 +5521,20 @@ export default function Home() {
           </div>
         </section>
         <section className="rail-section">
-          <div className="rail-title"><span>Budget</span><b>{budgetSource === "fal" ? "fal credits" : "manual"}</b></div>
+          <div className="rail-title"><span>Budget</span><b>{budgetProviderLabel}</b></div>
           <div className="cost-meter">
             <div><span className="cost-num">{formatCost(displayedCost)}</span><span className="cost-budget"> / {formatCost(budgetLimit || 0)}</span></div>
             <div className="cost-bar"><i style={{ width: `${budgetLimit > 0 ? Math.min(100, (displayedCost / budgetLimit) * 100) : 0}%` }} /></div>
             <p><span>character x {characterCandidateCount}</span><b>{formatCost(characterCandidateCost)}</b></p>
             <p><span>sheets x {readySheetCount}</span><b>{formatCost(readySheetCount * perImageEstimate)}</b></p>
-            <p><span>cut-outs x {removedSheetCount}</span><b>{formatCost(removedSheetCount * 0.02)}</b></p>
+            <p><span>{cutoutCostLabel} x {removedSheetCount}</span><b>{formatCost(removedSheetCount * 0.02)}</b></p>
             <p><span>estimated full</span><b>{formatCost(estimatedFullCost)}</b></p>
             <p><span>tracked so far</span><b>{formatCost(displayedCost)}</b></p>
             <div className="budget-controls">
               <div className="seg mini-seg">
                 <button className={budgetSource === "manual" ? "on" : ""} onClick={() => setBudgetSource("manual")}>manual</button>
                 <button className={budgetSource === "fal" ? "on" : ""} onClick={refreshFalBilling}>fal</button>
+                <button className={budgetSource === "openai" ? "on" : ""} onClick={() => { setBudgetSource("openai"); setBudgetStatus("OpenAI credit data is not available here; using GPT estimates."); }}>gpt</button>
               </div>
               <input
                 className="budget-input"
@@ -4728,7 +5546,7 @@ export default function Home() {
                 title="Manual budget limit"
               />
             </div>
-            {budgetStatus && <p className="budget-note"><span>{budgetStatus}</span></p>}
+            {budgetNote && <p className="budget-note"><span>{budgetNote}</span></p>}
           </div>
         </section>
         <section className="rail-section">
@@ -4754,7 +5572,9 @@ export default function Home() {
             {stageTabs.map((tab) => <button key={tab.id} className={activeCanvasTab === tab.id ? "on" : ""} onClick={() => setActiveCanvasTab(tab.id)}><span>{tab.num}</span>{tab.label}</button>)}
           </div>
           <div className="viewport-tools">
-            {["grid", "crop", "layers", "map", "eye", "..."].map((tool) => <button key={tool} title={tool}>{tool}</button>)}
+            {["grid", "crop", "layers", "map"].map((tool) => <button key={tool} title={tool}>{tool}</button>)}
+            <button title="Preview"><Eye size={15} /></button>
+            <button title="More">...</button>
           </div>
         </div>
         <div className="canvas-body">
@@ -4772,9 +5592,9 @@ export default function Home() {
       {renderInspector()}
 
       <footer className="statusbar">
-        <span><i className="pd ok pulse" /> connected . fal.ai</span>
+        <span><i className={`pd ${providerKeyStatus[imageProvider]?.configured ? "ok" : ""} pulse`} /> {providerKeyStatus[imageProvider]?.configured ? "connected" : "key needed"} . {activeProviderOption.label}</span>
         <span>session <b>{sessionShort}</b></span>
-        <span>model <b>{imageModel}{imageModel === "gpt-image-2" ? `:${gptImageQuality}` : ""}</b></span>
+        <span>model <b>{selectedProviderModelLabel}{modelSupportsQuality ? `:${gptImageQuality}` : ""}</b></span>
         <span>cache <b>{cacheInfo?.files.length || 0} files . {cacheSizeLabel}</b></span>
         <em />
         <span>mode <b>{gameMode}</b></span>
@@ -4782,13 +5602,92 @@ export default function Home() {
         <span><b>{formatCost(displayedCost)}</b> spent</span>
       </footer>
 
+      <div className="completion-controls">
+        <button className={`icon-toggle ${completionAlertsEnabled ? "on" : ""}`} onClick={() => setCompletionAlertsEnabled((value) => !value)} title={completionAlertsEnabled ? "Disable completion alerts" : "Enable completion alerts"}>
+          {completionAlertsEnabled ? <Bell size={14} /> : <BellOff size={14} />}
+        </button>
+        <button className={`icon-toggle ${completionSoundEnabled ? "on" : ""}`} onClick={() => setCompletionSoundEnabled((value) => !value)} title={completionSoundEnabled ? "Disable completion sound" : "Enable completion sound"}>
+          {completionSoundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+        </button>
+      </div>
+
+      {completionNotice && (
+        <div key={completionNotice.id} className="completion-notice" role="status" aria-live="polite">
+          <div className="completion-ring"><Sparkles size={26} /></div>
+          <b>{completionNotice.title}</b>
+          <span>{completionNotice.detail}</span>
+        </div>
+      )}
+
+      {backgroundPickerOpen && (
+        <div className="modal-backdrop" onClick={() => setBackgroundPickerOpen(false)}>
+          <aside className="modal background-picker-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="settings-title">
+              <div>
+                <b>Select Background</b>
+                <span>Generated and uploaded backgrounds for the sandbox view</span>
+              </div>
+              <button className="icon-btn" onClick={() => setBackgroundPickerOpen(false)} title="Close background picker"><X size={18} /></button>
+            </div>
+            {selectableBackgroundAssets.length ? (
+              <div className="background-picker-grid">
+                {selectableBackgroundAssets.map((asset) => (
+                  <button key={asset.id} className="background-choice" onClick={() => selectSandboxBackground(asset)}>
+                    <img src={asset.previewUrl} alt="" />
+                    <span><b>{asset.label}</b><em>{asset.source} . {asset.mode}</em></span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="background-empty">
+                <ImageIcon size={24} />
+                <span>No generated or uploaded backgrounds yet.</span>
+              </div>
+            )}
+            <div className="button-row">
+              <button className="btn ghost" onClick={() => customBackgroundFileInputRef.current?.click()}><Upload size={14} />Upload background</button>
+              <button className="btn ghost" onClick={clearSandboxBackgroundImage}><Palette size={14} />Use color only</button>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {exportModalOpen && (
+        <div className="modal-backdrop" onClick={() => setExportModalOpen(false)}>
+          <aside className="modal export-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="settings-title">
+              <div>
+                <b>Export</b>
+                <span>{defaultSaveLocation || "browser downloads / app default"}</span>
+              </div>
+              <button className="icon-btn" onClick={() => setExportModalOpen(false)} title="Close export"><X size={18} /></button>
+            </div>
+            <div className="settings-grid two">
+              {checkbox(exportOptions.frames, (value) => setExportOptions((prev) => ({ ...prev, frames: value })), "Frames")}
+              {checkbox(exportOptions.sheets, (value) => setExportOptions((prev) => ({ ...prev, sheets: value })), "Source sheets")}
+              {checkbox(exportOptions.cutouts, (value) => setExportOptions((prev) => ({ ...prev, cutouts: value })), "Cut-outs")}
+              {checkbox(exportOptions.settings, (value) => setExportOptions((prev) => ({ ...prev, settings: value })), "Settings JSON")}
+              {checkbox(exportOptions.zip, (value) => setExportOptions((prev) => ({ ...prev, zip: value })), "Zip bundle")}
+              {checkbox(exportOptions.includeTweaks, (value) => setExportOptions((prev) => ({ ...prev, includeTweaks: value })), "Include tweaks metadata")}
+            </div>
+            <p>Choose which generated files to package. Frame exports are trimmed to visible pixels, scaled with sandbox playtest adjustments, and centered on 512x512 transparent PNGs.</p>
+            <p>The browser download target still controls the final save prompt; Settings stores your preferred project location as a local note.</p>
+            <div className="button-row">
+              <button className="btn primary" onClick={runExport}><Download size={15} />Export selected</button>
+              <button className="btn ghost" onClick={() => setExportOptions(DEFAULT_EXPORT_OPTIONS)}><RotateCcw size={14} />Defaults</button>
+            </div>
+          </aside>
+        </div>
+      )}
+
       {tweaksOpen && (
         <aside className="tweaks-panel">
           <div className="tweaks-head"><b>Tweaks</b><button onClick={() => setTweaksOpen(false)}>x</button></div>
           {field("FPS", slider(fps, 2, 24, 1, setFps, "fps"))}
           {field("Background mode", (
             <div className="seg">
-              {(["default", "custom"] as const).map((mode) => <button key={mode} className={backgroundMode === mode ? "on" : ""} onClick={() => setBackgroundMode(mode)}>{mode}</button>)}
+              <button className={backgroundMode === "default" ? "on" : ""} onClick={() => setBackgroundMode("default")}>color</button>
+              <button className={backgroundMode === "custom" ? "on" : ""} onClick={() => setBackgroundMode("custom")}>image</button>
             </div>
           ))}
           {field("Layer 1", slider(customBgLayerOffsets[0], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [value, prev[1], prev[2]]), "px"))}
@@ -4799,49 +5698,117 @@ export default function Home() {
       )}
 
       {settingsOpen && (
-        <aside className="settings-panel">
-          <div className="tweaks-head"><b>Settings</b><button onClick={() => setSettingsOpen(false)}>x</button></div>
-          {field("Cache location", (
-            <div className="stacked-control">
-              <input className="studio-input" value={cacheDirInput} onChange={(event) => setCacheDirInput(event.target.value)} placeholder={cacheInfo?.dir || "generated-cache"} />
-              <div className="button-row">
-                <button className="btn" onClick={updateCacheDir}>Set cache dir</button>
-                <button className="btn ghost" onClick={openCacheDir}>Open cache</button>
-              </div>
+        <div className="modal-backdrop settings-backdrop" onClick={() => setSettingsOpen(false)}>
+          <aside className="settings-panel settings-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="settings-title">
+              <div><b>Settings</b><span>Runtime provider keys, paths, cache, and theme controls</span></div>
+              <button className="icon-btn" onClick={() => setSettingsOpen(false)} title="Close settings"><X size={18} /></button>
             </div>
-          ), cacheInfo?.dir)}
-          {field("Default save location", <input className="studio-input" value={defaultSaveLocation} onChange={(event) => setDefaultSaveLocation(event.target.value)} placeholder="Optional local note, e.g. P:\\project\\exports" />)}
-          {field("FAL API key", (
-            <textarea
-              className="studio-textarea compact"
-              value={falApiKeyNote}
-              onChange={(event) => setFalApiKeyNote(event.target.value)}
-              placeholder="Keep the real key in .env as FAL_KEY. A normal key runs generations; a fal admin key is required for account credit lookup."
-            />
-          ), "local note only")}
-          {field("Theme", (
-            <select className="studio-input" value={themeId} onChange={(event) => setThemeId(event.target.value as ThemeId)}>
-              {THEME_OPTIONS.map((theme) => <option key={theme.id} value={theme.id}>{theme.label}</option>)}
-            </select>
-          ))}
-          {checkbox(fontOverrideEnabled, setFontOverrideEnabled, "Override theme font")}
-          {field("Font", (
-            <select className="studio-input" value={fontId} onChange={(event) => setFontId(event.target.value as FontId)} disabled={!fontOverrideEnabled}>
-              {FONT_OPTIONS.map((font) => <option key={font.id} value={font.id}>{font.label}</option>)}
-            </select>
-          ))}
-          {field("Font size", slider(fontScale, 0.85, 1.35, 0.01, setFontScale, "x"))}
-          {field("Font color", <input className="studio-input" type="color" value={fontColor} onChange={(event) => setFontColor(event.target.value)} />)}
-        </aside>
+
+            <section className="settings-section">
+              <h3><KeyRound size={16} /> Providers</h3>
+              <div className="settings-grid two">
+                {PROVIDER_OPTIONS.map((provider) => {
+                  const status = providerKeyStatus[provider.id];
+                  return (
+                    <div className="provider-key-card" key={provider.id}>
+                      <div className="provider-key-head">
+                        <b>{provider.label}</b>
+                        <span className={status.configured ? "ok" : ""}>{status.configured ? `${status.source} . ${status.masked}` : "not configured"}</span>
+                      </div>
+                      <input
+                        className="studio-input"
+                        type="password"
+                        value={providerKeys[provider.id]}
+                        onChange={(event) => setProviderKeys((prev) => ({ ...prev, [provider.id]: event.target.value }))}
+                        placeholder={`Paste ${provider.label} API key for this server session`}
+                      />
+                      <div className="button-row">
+                        <button className="btn" onClick={() => saveProviderKey(provider.id)}><KeyRound size={14} /> Set key</button>
+                        <button className="btn ghost" onClick={() => clearProviderKey(provider.id)}><Trash2 size={14} /> Clear runtime</button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {providerKeyMessage && <p className="field-note">{providerKeyMessage}</p>}
+            </section>
+
+            <section className="settings-section">
+              <h3><FolderOpen size={16} /> Paths and cache</h3>
+              <div className="settings-grid two">
+                {field("Cache location", (
+                  <div className="stacked-control">
+                    <input className="studio-input" value={cacheDirInput} onChange={(event) => setCacheDirInput(event.target.value)} placeholder={cacheInfo?.dir || "generated-cache"} />
+                    <div className="button-row">
+                      <button className="btn" onClick={updateCacheDir}>Set cache dir</button>
+                      <button className="btn ghost" onClick={openCacheDir}><FolderOpen size={14} />Open cache</button>
+                      <button className="btn ghost" onClick={clearCacheDir}><Trash2 size={14} />Purge</button>
+                    </div>
+                  </div>
+                ), cacheInfo?.dir)}
+                {field("Default save location", (
+                  <div className="stacked-control">
+                    <input className="studio-input" value={defaultSaveLocation} onChange={(event) => setDefaultSaveLocation(event.target.value)} placeholder="Manual path, e.g. P:\\project\\exports" />
+                    <div className="button-row">
+                      <button className="btn ghost" onClick={chooseDefaultSaveDirectory}><FolderOpen size={14} />Browse</button>
+                      <button className="btn ghost" onClick={() => setDefaultSaveLocation("")}><RotateCcw size={14} />Default</button>
+                    </div>
+                  </div>
+                ), defaultSaveLocation || "app default")}
+              </div>
+              {cacheStatus && <p className="field-note">{cacheStatus}</p>}
+            </section>
+
+            <section className="settings-section">
+              <h3><Palette size={16} /> Theme and text</h3>
+              <div className="settings-grid two">
+                {field("Theme", (
+                  <select className="studio-input" value={themeId} onChange={(event) => setThemeId(event.target.value as ThemeId)}>
+                    {THEME_OPTIONS.map((theme) => <option key={theme.id} value={theme.id}>{theme.label}</option>)}
+                  </select>
+                ))}
+                {field("Font", (
+                  <select className="studio-input" value={fontId} onChange={(event) => setFontId(event.target.value as FontId)} disabled={!fontOverrideEnabled}>
+                    {FONT_OPTIONS.map((font) => <option key={font.id} value={font.id}>{font.label}</option>)}
+                  </select>
+                ), fontOverrideEnabled ? "custom" : `theme: ${FONT_OPTIONS.find((font) => font.id === activeTheme.defaultFont)?.label}`)}
+                {checkbox(fontOverrideEnabled, setFontOverrideEnabled, "Override theme font")}
+                {field("Font size", slider(fontScale, 0.85, 1.35, 0.01, setFontScale, "x"))}
+                {field("Primary text color", <input className="studio-input color-input" type="color" value={primaryFontColor} onChange={(event) => setPrimaryFontColor(event.target.value)} />)}
+                {field("Muted text color", <input className="studio-input color-input" type="color" value={mutedFontColor} onChange={(event) => setMutedFontColor(event.target.value)} />)}
+              </div>
+            </section>
+
+            <section className="settings-section compact">
+              <h3><Info size={16} /> App</h3>
+              <div className="settings-grid two">
+                {checkbox(completionAlertsEnabled, setCompletionAlertsEnabled, "Completion alerts")}
+                {checkbox(completionSoundEnabled, setCompletionSoundEnabled, "Completion sound")}
+              </div>
+              <p className="field-note">Runtime API keys are stored only in the running Next server process. They apply immediately and disappear when the server restarts.</p>
+            </section>
+          </aside>
+        </div>
       )}
 
       {helpOpen && (
-        <aside className="help-panel">
-          <div className="tweaks-head"><b>About ssgen</b><button onClick={() => setHelpOpen(false)}>x</button></div>
-          <p>ssgen creates character candidates, sprite sheets, cut-outs, frame slices, and sandbox playtests through fal-hosted image models.</p>
-          <p>Motion guidance is for animation mechanics, such as spider gait, creature locomotion, or floating movement. Style steering is for visual identity and art direction.</p>
-          <p>Generation estimates are learned from completed runs in this browser and update as you test more model, quality, and size combinations.</p>
-        </aside>
+        <div className="modal-backdrop" onClick={() => setHelpOpen(false)}>
+          <aside className="help-panel about-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="settings-title">
+              <div className="about-brand"><div className="brand-mark">{Array.from({ length: 16 }).map((_, index) => <i key={index} />)}</div><div><b>ssgen</b><span>version 0.4.24</span></div></div>
+              <button className="icon-btn" onClick={() => setHelpOpen(false)} title="Close about"><X size={18} /></button>
+            </div>
+            <p>ssgen builds character candidates, sprite sheets, transparent cut-outs, frame slices, and playtest sandboxes for side-scroller and isometric RPG workflows.</p>
+            <p>Generation can run through fal.ai or the direct OpenAI Image API, with local cache browsing, motion guidance, style steering, and exportable tuning metadata.</p>
+            <div className="about-links">
+              <span>Forked from <a href="https://github.com/bennyschmidt/sprite-sheet-creator" target="_blank" rel="noreferrer">sprite-sheet-creator</a></span>
+              <span>By <b>CerebralDev & His AI Friends</b></span>
+              <span>Repo <a href="https://github.com/CerebralDev/ssgen" target="_blank" rel="noreferrer">github.com/CerebralDev/ssgen</a></span>
+            </div>
+            <p className="field-note">Motion guidance controls animation mechanics. Style steering controls identity and art direction. Estimates are learned from completed runs in this browser.</p>
+          </aside>
+        </div>
       )}
 
       {themeOpen && (

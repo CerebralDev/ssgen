@@ -1,12 +1,9 @@
 import { fal } from "@fal-ai/client";
 import { NextRequest, NextResponse } from "next/server";
-import { generateImage, GenerationSize, ImageModel, AspectRatio, GptImageQuality } from "../../lib/generate-image";
+import { generateImage, GenerationSize, AspectRatio } from "../../lib/generate-image";
+import { GptImageQuality, ImageModel, ProviderId, normalizeProviderSelection } from "../../lib/provider-config";
+import { getProviderCredential } from "../../lib/runtime-credentials";
 import { getVisualStylePrompt } from "../../lib/visual-styles";
-
-// Configure fal client with API key from environment
-fal.config({
-  credentials: process.env.FAL_KEY,
-});
 
 const LAYER1_PROMPT = (characterPrompt: string, stylePrompt: string, guidance?: string) => {
   const prompt = `Create the SKY/BACKDROP layer for a side-scrolling game parallax background.
@@ -113,6 +110,7 @@ function normalizeImageUrlList(values: Array<string | string[] | undefined>): st
 }
 
 async function generateLayer(
+  provider: ProviderId,
   model: ImageModel,
   prompt: string,
   imageUrls: string[],
@@ -120,12 +118,17 @@ async function generateLayer(
   gptImageQuality?: GptImageQuality,
   generationSize?: GenerationSize
 ): Promise<{ url: string; width: number; height: number }> {
-  return generateImage({ model, prompt, imageUrls, aspectRatio, gptImageQuality, generationSize });
+  return generateImage({ provider, model, prompt, imageUrls, aspectRatio, gptImageQuality, generationSize });
 }
 
 async function removeBackground(
   imageUrl: string
 ): Promise<{ url: string; width: number; height: number }> {
+  const falKey = getProviderCredential("fal");
+  if (!falKey) {
+    throw new Error("FAL API key is required for background removal. Add it in Settings or set FAL_KEY.");
+  }
+  fal.config({ credentials: falKey });
   const result = await fal.subscribe("fal-ai/bria/background/remove", {
     input: {
       image_url: imageUrl,
@@ -156,7 +159,10 @@ export async function POST(request: NextRequest) {
       mode, // Optional: "side-scroller" | "isometric"
       regenerateLayer, // Optional: 1, 2, or 3 to regenerate only that layer
       existingLayers, // Optional: { layer1Url, layer2Url, layer3Url } for single layer regen
+      provider: rawProvider,
+      imageProvider,
       imageModel,
+      model: rawModel,
       gptImageQuality,
       visualStyleId,
       customVisualStyle,
@@ -167,7 +173,12 @@ export async function POST(request: NextRequest) {
       styleReferenceImageUrls,
     } = await request.json();
 
-    const model: ImageModel = imageModel === "gpt-image-2" ? "gpt-image-2" : "nano-banana-pro";
+    const { provider, model } = normalizeProviderSelection({
+      provider: rawProvider,
+      imageProvider,
+      imageModel,
+      model: rawModel,
+    });
     const quality: GptImageQuality | undefined =
       gptImageQuality === "low" || gptImageQuality === "medium" || gptImageQuality === "high"
         ? gptImageQuality
@@ -194,6 +205,7 @@ export async function POST(request: NextRequest) {
     // Isometric map generation - single large map image
     if (mode === "isometric") {
       const map = await generateLayer(
+        provider,
         model,
         ISOMETRIC_MAP_PROMPT(characterPrompt, stylePrompt, backgroundGuidanceText),
         normalizeImageUrlList([characterImageUrl, styleReferenceInputs]),
@@ -213,6 +225,7 @@ export async function POST(request: NextRequest) {
     if (regenerateLayer && existingLayers) {
       if (regenerateLayer === 1) {
         const layer1 = await generateLayer(
+          provider,
           model,
           LAYER1_PROMPT(characterPrompt, stylePrompt, backgroundGuidanceText),
           normalizeImageUrlList([characterImageUrl, styleReferenceInputs]),
@@ -230,6 +243,7 @@ export async function POST(request: NextRequest) {
         });
       } else if (regenerateLayer === 2) {
         const layer2Raw = await generateLayer(
+          provider,
           model,
           LAYER2_PROMPT(stylePrompt, backgroundGuidanceText),
           normalizeImageUrlList([characterImageUrl, existingLayers.layer1Url, styleReferenceInputs]),
@@ -248,6 +262,7 @@ export async function POST(request: NextRequest) {
         });
       } else if (regenerateLayer === 3) {
         const layer3Raw = await generateLayer(
+          provider,
           model,
           LAYER3_PROMPT(stylePrompt, backgroundGuidanceText),
           normalizeImageUrlList([characterImageUrl, existingLayers.layer1Url, existingLayers.layer2Url, styleReferenceInputs]),
@@ -270,6 +285,7 @@ export async function POST(request: NextRequest) {
     // Generate all layers
     // Layer 1: Sky/Background (furthest)
     const layer1 = await generateLayer(
+      provider,
       model,
       LAYER1_PROMPT(characterPrompt, stylePrompt, backgroundGuidanceText),
       normalizeImageUrlList([characterImageUrl, styleReferenceInputs]),
@@ -280,6 +296,7 @@ export async function POST(request: NextRequest) {
 
     // Layer 2: Midground - needs character + layer 1 as reference
     const layer2Raw = await generateLayer(
+      provider,
       model,
       LAYER2_PROMPT(stylePrompt, backgroundGuidanceText),
       normalizeImageUrlList([characterImageUrl, layer1.url, styleReferenceInputs]),
@@ -293,6 +310,7 @@ export async function POST(request: NextRequest) {
 
     // Layer 3: Foreground - needs character + layer 1 + layer 2 as reference
     const layer3Raw = await generateLayer(
+      provider,
       model,
       LAYER3_PROMPT(stylePrompt, backgroundGuidanceText),
       normalizeImageUrlList([characterImageUrl, layer1.url, layer2.url, styleReferenceInputs]),
@@ -318,6 +336,8 @@ export async function POST(request: NextRequest) {
     if (error && typeof error === "object" && "body" in error) {
       console.error("Background generation error body:", JSON.stringify((error as { body: unknown }).body, null, 2));
     }
-    return NextResponse.json({ error: "Failed to generate background layers" }, { status: 500 });
+    const message = error instanceof Error && error.message ? error.message : "Failed to generate background layers";
+    const status = /API key|not configured|required/i.test(message) ? 400 : 500;
+    return NextResponse.json({ error: message }, { status });
   }
 }

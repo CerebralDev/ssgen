@@ -42,6 +42,7 @@ export async function POST(request: NextRequest) {
       const cached = await saveRemoteImageToCache({
         imageUrl: body.imageUrl,
         sessionId: body.sessionId,
+        provider: body.provider,
         model: body.model,
         spriteId: body.spriteId,
         stage: body.stage,

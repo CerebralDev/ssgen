@@ -1,12 +1,7 @@
-import { fal } from "@fal-ai/client";
 import { NextRequest, NextResponse } from "next/server";
-import { generateImage, GenerationSize, ImageModel, AspectRatio, GptImageQuality } from "../../lib/generate-image";
+import { generateImage, GenerationSize, AspectRatio } from "../../lib/generate-image";
+import { GptImageQuality, normalizeProviderSelection } from "../../lib/provider-config";
 import { getVisualStylePrompt } from "../../lib/visual-styles";
-
-// Configure fal client with API key from environment
-fal.config({
-  credentials: process.env.FAL_KEY,
-});
 
 const WALK_SPRITE_PROMPT = `Create a 4-frame pixel art walk cycle sprite sheet of this character.
 
@@ -412,7 +407,10 @@ export async function POST(request: NextRequest) {
       motionGuidance,
       referenceImageUrls,
       generationSize: rawGenerationSize,
+      provider: rawProvider,
+      imageProvider,
       imageModel,
+      model: rawModel,
       gptImageQuality,
       visualStyleId,
       customVisualStyle,
@@ -429,7 +427,12 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const model: ImageModel = imageModel === "gpt-image-2" ? "gpt-image-2" : "nano-banana-pro";
+    const { provider, model } = normalizeProviderSelection({
+      provider: rawProvider,
+      imageProvider,
+      imageModel,
+      model: rawModel,
+    });
     const quality: GptImageQuality | undefined =
       gptImageQuality === "low" || gptImageQuality === "medium" || gptImageQuality === "high"
         ? gptImageQuality
@@ -481,6 +484,7 @@ If any earlier wording conflicts with this selected visual style, the selected v
 
     const startedAt = Date.now();
     const image = await generateImage({
+      provider,
       model,
       prompt,
       imageUrls,
@@ -505,9 +509,10 @@ If any earlier wording conflicts with this selected visual style, the selected v
       error instanceof Error && error.message
         ? error.message
         : "Failed to generate sprite sheet";
+    const status = /API key|not configured|required/i.test(message) ? 400 : 500;
     return NextResponse.json(
       { error: message },
-      { status: 500 }
+      { status }
     );
   }
 }
