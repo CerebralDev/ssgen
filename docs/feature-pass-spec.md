@@ -115,3 +115,13 @@ Established for the browser annotation cleanup:
 - Completion alerts are non-modal overlays with optional Web Audio feedback and persistent alert/sound toggles in Settings.
 - Pipeline console can dock to the bottom strip and restore without losing log state.
 - Sandbox controls own viewport presets, map scale, player scale, shadow controls, background upload/color/day-night controls, and generate-background placement.
+
+## Prompt Flow and Inspector Follow-Up
+
+Established for the prompt-flow/right-inspector pass:
+
+- `docs/prompt-generation-flow.md` is the canonical developer write-up for exact prompt templates, style steering, motion guidance, attack modifier injection, background guidance, and generation/regeneration reference image ordering.
+- The character stage keeps a browser-local Recent Images picker for uploaded source images so previous image-to-style inputs can be reused without hunting through the filesystem.
+- Provider settings include a gray `test key` action per provider, with untested/pending/pass/fail status indicators.
+- Settings has explicit Cancel and Save-and-close controls; Cancel reverts unsaved modal edits while provider key Set/Clear/Test remain explicit runtime actions.
+- The right inspector is ordered Generation, Motion guidance, Style/Sheet config, then Session. Generation includes the side-scroller/isometric selector, mode-specific action toggles, and the attack modifier beneath those toggles.

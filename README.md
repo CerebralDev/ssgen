@@ -45,6 +45,9 @@ Sprite sheet generator for 2D pixel art characters. Built with provider support 
 - **Export modal** for packaging frames, sheets, cut-outs, and settings metadata into one ZIP.
 - **Normalized frame export** trims every frame to visible pixels, applies sandbox action/player scale tweaks, and centers the result on a 512x512 transparent PNG.
 - **Completion alerts and dockable console** for long generation runs, with local toggles for alerts and sound.
+- **Recent uploaded source images** so image-to-style character inputs can be reused from a local browser history.
+- **Provider key tests** in Settings for quick FAL/OpenAI runtime key validation.
+- **Prompt flow documentation** in `docs/prompt-generation-flow.md` covering exact prompt templates, steering injection, and reference-image routing.
 
 ### Image Providers and Models
 
@@ -69,6 +72,8 @@ npm install
 2. Configure provider keys.
 
 The easiest local workflow is to open **Settings** in the app and paste a FAL or OpenAI API key. Runtime keys are stored only in the running Next.js server process, apply immediately, and disappear when the server restarts.
+
+Use the **test key** button in Settings to validate a runtime or environment provider key before starting a generation run.
 
 The Budget panel follows the active provider. FAL can show credit data when available; OpenAI/GPT displays local cost estimates and manual budget tracking.
 

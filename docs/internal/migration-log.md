@@ -49,6 +49,11 @@ Completed in this pass:
 - non-modal completion alerts with optional sound controls
 - dockable pipeline console
 - sandbox viewport presets, shared background controls, and expanded shadow controls
+- prompt/generation flow documentation in `docs/prompt-generation-flow.md`
+- recent uploaded source-image picker for character image-to-style generation
+- provider key test actions in Settings
+- explicit Settings cancel/save-close controls
+- right-inspector ordering with Generation, mode selector/options, Motion guidance, Style/Sheet config, then Session
 
 Still deferred:
 

@@ -9,9 +9,14 @@ import {
   ArrowUp,
   Bell,
   BellOff,
+  Check,
   ChevronRight,
+  Circle,
+  CircleCheck,
+  CircleX,
   Eye,
   FolderOpen,
+  History,
   Image as ImageIcon,
   KeyRound,
   Maximize2,
@@ -204,6 +209,13 @@ interface ProviderKeyStatus {
   masked: string | null;
 }
 
+type ProviderKeyTestState = "untested" | "pending" | "passed" | "failed";
+
+interface ProviderKeyTestResult {
+  state: ProviderKeyTestState;
+  message: string;
+}
+
 interface FalBillingInfo {
   availableCredits: number | null;
   currency: string;
@@ -285,6 +297,28 @@ interface SandboxBackgroundAsset {
   createdAt: string;
 }
 
+interface RecentSourceImage {
+  id: string;
+  label: string;
+  url: string;
+  note?: string;
+  createdAt: string;
+}
+
+interface SettingsSnapshot {
+  providerKeys: Record<ProviderId, string>;
+  cacheDirInput: string;
+  defaultSaveLocation: string;
+  themeId: ThemeId;
+  fontId: FontId;
+  fontOverrideEnabled: boolean;
+  fontScale: number;
+  primaryFontColor: string;
+  mutedFontColor: string;
+  completionAlertsEnabled: boolean;
+  completionSoundEnabled: boolean;
+}
+
 interface ExportOptions {
   frames: boolean;
   sheets: boolean;
@@ -309,6 +343,7 @@ const STORAGE_KEYS = {
   sandboxViewportWidth: "ssgen.sandboxViewportWidth",
   sandboxViewportHeight: "ssgen.sandboxViewportHeight",
   sandboxBackgroundMode: "ssgen.sandboxBackgroundMode",
+  recentSourceImages: "ssgen.recentSourceImages.v1",
 };
 
 const CHARACTER_SIZE_OPTIONS: Array<{ id: CharacterGenerationSize; label: string; detail: string }> = [
@@ -721,9 +756,9 @@ export default function Home() {
   const [activeCanvasTab, setActiveCanvasTab] = useState("editor");
   const [inspectorOpen, setInspectorOpen] = useState<Record<string, boolean>>({
     generation: true,
+    motion: true,
     style: true,
     sheet: true,
-    rig: true,
     session: true,
   });
   const [tweaksOpen, setTweaksOpen] = useState(false);
@@ -765,6 +800,9 @@ export default function Home() {
   const [isoIncludeJump, setIsoIncludeJump] = useState(false);
   const [isoIncludeAttack, setIsoIncludeAttack] = useState(false);
   const [isoIncludeIdle, setIsoIncludeIdle] = useState(false);
+  const [sideIncludeJump, setSideIncludeJump] = useState(true);
+  const [sideIncludeAttack, setSideIncludeAttack] = useState(true);
+  const [sideIncludeIdle, setSideIncludeIdle] = useState(true);
   const [motionGuidanceEnabled, setMotionGuidanceEnabled] = useState(false);
   const [promptEnhancement, setPromptEnhancement] = useState("");
   const [regeneratePromptEnhancement, setRegeneratePromptEnhancement] = useState("");
@@ -808,8 +846,15 @@ export default function Home() {
     fal: { configured: false, source: "missing", masked: null },
     openai: { configured: false, source: "missing", masked: null },
   });
+  const [providerKeyTests, setProviderKeyTests] = useState<Record<ProviderId, ProviderKeyTestResult>>({
+    fal: { state: "untested", message: "untested" },
+    openai: { state: "untested", message: "untested" },
+  });
   const [providerKeyMessage, setProviderKeyMessage] = useState("");
+  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
   const [cachedGalleryOpen, setCachedGalleryOpen] = useState(false);
+  const [recentImagesOpen, setRecentImagesOpen] = useState(false);
+  const [recentSourceImages, setRecentSourceImages] = useState<RecentSourceImage[]>([]);
   const [editingSavedStyleId, setEditingSavedStyleId] = useState<string | null>(null);
   const selectedVisualStyles = VISUAL_STYLES.filter((style) => selectedVisualStyleIds.includes(style.id));
   const pinnedCustomStyles = savedCustomStyles.filter((style) => style.addToStyleList);
@@ -1057,6 +1102,15 @@ export default function Home() {
     }
     const savedBackgroundMode = window.localStorage.getItem(STORAGE_KEYS.sandboxBackgroundMode);
     if (savedBackgroundMode === "default" || savedBackgroundMode === "custom") setBackgroundMode(savedBackgroundMode);
+    const savedRecentSourceImages = window.localStorage.getItem(STORAGE_KEYS.recentSourceImages);
+    if (savedRecentSourceImages) {
+      try {
+        const parsed = JSON.parse(savedRecentSourceImages);
+        if (Array.isArray(parsed)) setRecentSourceImages(parsed.slice(0, 18));
+      } catch {
+        // Ignore malformed recent-image payloads.
+      }
+    }
     const savedTimings = window.localStorage.getItem(STORAGE_KEYS.timing);
     if (savedTimings) {
       try {
@@ -1171,6 +1225,10 @@ export default function Home() {
   }, [savedCustomStyles]);
 
   useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.recentSourceImages, JSON.stringify(recentSourceImages.slice(0, 18)));
+  }, [recentSourceImages]);
+
+  useEffect(() => {
     window.localStorage.setItem(STORAGE_KEYS.timing, JSON.stringify(generationTimings.slice(-100)));
   }, [generationTimings]);
 
@@ -1187,8 +1245,8 @@ export default function Home() {
     setInspectorOpen((prev) => ({
       ...prev,
       generation: stageId === "character" || stageId === "sprites",
+      motion: true,
       style: true,
-      rig: gameMode === "isometric",
       session: true,
     }));
   }, [stageId, gameMode]);
@@ -1813,6 +1871,13 @@ export default function Home() {
       motionGuidanceEnabled,
       promptEnhancement,
       backgroundPromptGuidance,
+      sideIncludeJump,
+      sideIncludeAttack,
+      sideIncludeIdle,
+      isoMovementMode,
+      isoIncludeJump,
+      isoIncludeAttack,
+      isoIncludeIdle,
       themeId,
       fontId,
       fontOverrideEnabled,
@@ -1863,6 +1928,13 @@ export default function Home() {
         if (typeof payload.motionGuidanceEnabled === "boolean") setMotionGuidanceEnabled(payload.motionGuidanceEnabled);
         if (typeof payload.promptEnhancement === "string") setPromptEnhancement(payload.promptEnhancement);
         if (typeof payload.backgroundPromptGuidance === "string") setBackgroundPromptGuidance(payload.backgroundPromptGuidance);
+        if (typeof payload.sideIncludeJump === "boolean") setSideIncludeJump(payload.sideIncludeJump);
+        if (typeof payload.sideIncludeAttack === "boolean") setSideIncludeAttack(payload.sideIncludeAttack);
+        if (typeof payload.sideIncludeIdle === "boolean") setSideIncludeIdle(payload.sideIncludeIdle);
+        if (payload.isoMovementMode === "4-way" || payload.isoMovementMode === "8-way") setIsoMovementMode(payload.isoMovementMode);
+        if (typeof payload.isoIncludeJump === "boolean") setIsoIncludeJump(payload.isoIncludeJump);
+        if (typeof payload.isoIncludeAttack === "boolean") setIsoIncludeAttack(payload.isoIncludeAttack);
+        if (typeof payload.isoIncludeIdle === "boolean") setIsoIncludeIdle(payload.isoIncludeIdle);
         if (THEME_OPTIONS.some((theme) => theme.id === payload.themeId)) setThemeId(payload.themeId);
         if (FONT_OPTIONS.some((font) => font.id === payload.fontId)) setFontId(payload.fontId);
         if (typeof payload.fontOverrideEnabled === "boolean") setFontOverrideEnabled(payload.fontOverrideEnabled);
@@ -1893,6 +1965,49 @@ export default function Home() {
     setBudgetStatus(provider === "openai" ? "OpenAI billing lookup is not available here; showing GPT estimates." : null);
   };
 
+  const snapshotSettings = (): SettingsSnapshot => ({
+    providerKeys,
+    cacheDirInput,
+    defaultSaveLocation,
+    themeId,
+    fontId,
+    fontOverrideEnabled,
+    fontScale,
+    primaryFontColor,
+    mutedFontColor,
+    completionAlertsEnabled,
+    completionSoundEnabled,
+  });
+
+  const openSettings = () => {
+    setSettingsSnapshot(snapshotSettings());
+    setSettingsOpen(true);
+  };
+
+  const cancelSettings = () => {
+    if (settingsSnapshot) {
+      setProviderKeys(settingsSnapshot.providerKeys);
+      setCacheDirInput(settingsSnapshot.cacheDirInput);
+      setDefaultSaveLocation(settingsSnapshot.defaultSaveLocation);
+      setThemeId(settingsSnapshot.themeId);
+      setFontId(settingsSnapshot.fontId);
+      setFontOverrideEnabled(settingsSnapshot.fontOverrideEnabled);
+      setFontScale(settingsSnapshot.fontScale);
+      setPrimaryFontColor(settingsSnapshot.primaryFontColor);
+      setMutedFontColor(settingsSnapshot.mutedFontColor);
+      setCompletionAlertsEnabled(settingsSnapshot.completionAlertsEnabled);
+      setCompletionSoundEnabled(settingsSnapshot.completionSoundEnabled);
+    }
+    setProviderKeyMessage("");
+    setSettingsSnapshot(null);
+    setSettingsOpen(false);
+  };
+
+  const saveAndCloseSettings = () => {
+    setSettingsSnapshot(null);
+    setSettingsOpen(false);
+  };
+
   const saveProviderKey = async (provider: ProviderId) => {
     setProviderKeyMessage("");
     try {
@@ -1905,6 +2020,7 @@ export default function Home() {
       if (!response.ok) throw new Error(data.error || "Failed to save provider key");
       if (data.providers) setProviderKeyStatus(data.providers);
       setProviderKeys((prev) => ({ ...prev, [provider]: "" }));
+      setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "untested", message: "untested" } }));
       setProviderKeyMessage(`${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} key configured for this server session.`);
     } catch (err) {
       setProviderKeyMessage(err instanceof Error ? err.message : "Failed to save provider key");
@@ -1922,9 +2038,30 @@ export default function Home() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Failed to clear provider key");
       if (data.providers) setProviderKeyStatus(data.providers);
+      setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "untested", message: "untested" } }));
       setProviderKeyMessage(`${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} runtime key cleared.`);
     } catch (err) {
       setProviderKeyMessage(err instanceof Error ? err.message : "Failed to clear provider key");
+    }
+  };
+
+  const testProviderKey = async (provider: ProviderId) => {
+    setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "pending", message: "pending" } }));
+    setProviderKeyMessage("");
+    try {
+      const response = await fetch("/api/provider-keys/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, key: providerKeys[provider] || undefined }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || data.error || "test failed");
+      setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "passed", message: data.message || "test passed" } }));
+    } catch (err) {
+      setProviderKeyTests((prev) => ({
+        ...prev,
+        [provider]: { state: "failed", message: err instanceof Error ? err.message : "test failed" },
+      }));
     }
   };
 
@@ -2152,6 +2289,13 @@ export default function Home() {
 
     return refs.length ? refs : undefined;
   };
+
+  const getSideScrollerSheetOrder = (): Array<"walk" | "jump" | "attack" | "idle"> => [
+    "walk",
+    ...(sideIncludeJump ? (["jump"] as const) : []),
+    ...(sideIncludeAttack ? (["attack"] as const) : []),
+    ...(sideIncludeIdle ? (["idle"] as const) : []),
+  ];
 
   const getSideScrollerReferenceUrls = (type: "walk" | "jump" | "attack" | "idle") => {
     const refs: string[] = [];
@@ -2423,53 +2567,37 @@ export default function Home() {
         }
         commitIsoSprites(specs, generatedSprites);
       } else {
-        const labels = ["Walk", "Jump", "Attack", "Idle"];
-        pendingSideTypesRef.current = ["walk", "jump", "attack", "idle"];
+        const sideTypes = getSideScrollerSheetOrder();
+        const labels = sideTypes.map((type) => type[0].toUpperCase() + type.slice(1));
+        pendingSideTypesRef.current = sideTypes;
         beginSpriteGenerationProgress(labels);
-        const walkResult = await generateSpriteAsset({ type: "walk", label: "Walk", promptText: motionGuidanceForRequest, characterImageUrlOverride: spriteSourceImageUrl });
-        setWalkSpriteSheetUrl(walkResult.imageUrl);
-        generatedSideResultsRef.current.walk = walkResult.imageUrl;
-        pendingSideTypesRef.current = ["jump", "attack", "idle"];
-        advanceSpriteGenerationProgress("Walk", "Jump");
-
-        if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
-        const jumpResult = await generateSpriteAsset({
-          type: "jump",
-          label: "Jump",
-          referenceImageUrls: [walkResult.imageUrl],
-          promptText: motionGuidanceForRequest,
-          characterImageUrlOverride: spriteSourceImageUrl,
-        });
-        setJumpSpriteSheetUrl(jumpResult.imageUrl);
-        generatedSideResultsRef.current.jump = jumpResult.imageUrl;
-        pendingSideTypesRef.current = ["attack", "idle"];
-        advanceSpriteGenerationProgress("Jump", "Attack");
-
-        if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
-        const attackResult = await generateSpriteAsset({
-          type: "attack",
-          label: "Attack",
-          referenceImageUrls: [walkResult.imageUrl, jumpResult.imageUrl],
-          promptText: motionGuidanceForRequest,
-          characterImageUrlOverride: spriteSourceImageUrl,
-        });
-        setAttackSpriteSheetUrl(attackResult.imageUrl);
-        generatedSideResultsRef.current.attack = attackResult.imageUrl;
-        pendingSideTypesRef.current = ["idle"];
-        advanceSpriteGenerationProgress("Attack", "Idle");
-
-        if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
-        const idleResult = await generateSpriteAsset({
-          type: "idle",
-          label: "Idle",
-          referenceImageUrls: [walkResult.imageUrl, jumpResult.imageUrl],
-          promptText: motionGuidanceForRequest,
-          characterImageUrlOverride: spriteSourceImageUrl,
-        });
-        setIdleSpriteSheetUrl(idleResult.imageUrl);
-        generatedSideResultsRef.current.idle = idleResult.imageUrl;
-        pendingSideTypesRef.current = [];
-        advanceSpriteGenerationProgress("Idle", null);
+        const generated: Partial<Record<"walk" | "jump" | "attack" | "idle", string>> = {};
+        for (let index = 0; index < sideTypes.length; index += 1) {
+          if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+          const type = sideTypes[index];
+          const label = labels[index];
+          const referenceImageUrls =
+            type === "walk"
+              ? undefined
+              : type === "jump"
+              ? generated.walk ? [generated.walk] : undefined
+              : [generated.walk, generated.jump].filter(Boolean) as string[];
+          const result = await generateSpriteAsset({
+            type,
+            label,
+            referenceImageUrls,
+            promptText: motionGuidanceForRequest,
+            characterImageUrlOverride: spriteSourceImageUrl,
+          });
+          generated[type] = result.imageUrl;
+          if (type === "walk") setWalkSpriteSheetUrl(result.imageUrl);
+          if (type === "jump") setJumpSpriteSheetUrl(result.imageUrl);
+          if (type === "attack") setAttackSpriteSheetUrl(result.imageUrl);
+          if (type === "idle") setIdleSpriteSheetUrl(result.imageUrl);
+          generatedSideResultsRef.current = { ...generated };
+          pendingSideTypesRef.current = sideTypes.slice(index + 1);
+          advanceSpriteGenerationProgress(label, labels[index + 1] || null);
+        }
       }
 
       setCompletedSteps((prev) => new Set([...Array.from(prev), 1]));
@@ -2931,8 +3059,16 @@ export default function Home() {
       return false;
     }
 
-    if (!walkSpriteSheetUrl || !jumpSpriteSheetUrl || !attackSpriteSheetUrl || !idleSpriteSheetUrl) {
-      addPipelineLog("Background removal skipped", "warn", "All four side-scroller sheets are required.");
+    const sideSources: Record<"walk" | "jump" | "attack" | "idle", string | null> = {
+      walk: walkSpriteSheetUrl,
+      jump: jumpSpriteSheetUrl,
+      attack: attackSpriteSheetUrl,
+      idle: idleSpriteSheetUrl,
+    };
+    const sideTypes = getSideScrollerSheetOrder();
+    const missingTypes = sideTypes.filter((type) => !sideSources[type]);
+    if (missingTypes.length) {
+      addPipelineLog("Background removal skipped", "warn", `Missing side-scroller sheets: ${missingTypes.join(", ")}.`);
       return false;
     }
 
@@ -2940,9 +3076,8 @@ export default function Home() {
     setIsRemovingBg(true);
 
     try {
-      // Build list of URLs to remove backgrounds from
-      const bgRemovalUrls = [walkSpriteSheetUrl, jumpSpriteSheetUrl, attackSpriteSheetUrl, idleSpriteSheetUrl];
-      addPipelineLog("POST /api/remove-background", "info", "walk, jump, attack, idle");
+      const bgRemovalUrls = sideTypes.map((type) => sideSources[type] as string);
+      addPipelineLog("POST /api/remove-background", "info", sideTypes.join(", "));
 
       const responses = await Promise.all(
         bgRemovalUrls.map((url) =>
@@ -2961,27 +3096,33 @@ export default function Home() {
         if (!responses[i].ok) throw new Error(results[i].error || "Failed to remove background");
       }
 
-      // Set walk/jump/attack/idle bg removed URLs
-      const [walkCached, jumpCached, attackCached, idleCached] = await Promise.all([
-        cacheImage(results[0].imageUrl, "walk", "background-removed"),
-        cacheImage(results[1].imageUrl, "jump", "background-removed"),
-        cacheImage(results[2].imageUrl, "attack", "background-removed"),
-        cacheImage(results[3].imageUrl, "idle", "background-removed"),
-      ]);
-      setWalkBgRemovedUrl(walkCached || results[0].imageUrl);
-      setJumpBgRemovedUrl(jumpCached || results[1].imageUrl);
-      setAttackBgRemovedUrl(attackCached || results[2].imageUrl);
-      setIdleBgRemovedUrl(idleCached || results[3].imageUrl);
-      setWalkSpriteSheetDimensions({ width: results[0].width, height: results[0].height });
-      setJumpSpriteSheetDimensions({ width: results[1].width, height: results[1].height });
-      setAttackSpriteSheetDimensions({ width: results[2].width, height: results[2].height });
-      setIdleSpriteSheetDimensions({ width: results[3].width, height: results[3].height });
+      const cached = await Promise.all(sideTypes.map((type, index) => cacheImage(results[index].imageUrl, type, "background-removed")));
+      sideTypes.forEach((type, index) => {
+        const nextUrl = cached[index] || results[index].imageUrl;
+        const dimensions = { width: results[index].width, height: results[index].height };
+        if (type === "walk") {
+          setWalkBgRemovedUrl(nextUrl);
+          setWalkSpriteSheetDimensions(dimensions);
+        }
+        if (type === "jump") {
+          setJumpBgRemovedUrl(nextUrl);
+          setJumpSpriteSheetDimensions(dimensions);
+        }
+        if (type === "attack") {
+          setAttackBgRemovedUrl(nextUrl);
+          setAttackSpriteSheetDimensions(dimensions);
+        }
+        if (type === "idle") {
+          setIdleBgRemovedUrl(nextUrl);
+          setIdleSpriteSheetDimensions(dimensions);
+        }
+      });
 
       setCompletedSteps((prev) => new Set([...Array.from(prev), 2]));
       setCurrentStep(3);
-      addPipelineLog("Background removal complete", "success", "4 sheets cut out");
+      addPipelineLog("Background removal complete", "success", `${sideTypes.length} sheets cut out`);
       if (budgetSource === "fal") refreshFalBilling();
-      showCompletionNotice("Cut-out Complete", "4 sheets transparent");
+      showCompletionNotice("Cut-out Complete", `${sideTypes.length} sheets transparent`);
       return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to remove background");
@@ -3814,6 +3955,17 @@ export default function Home() {
       sandboxPlayerScale,
       shadowSettings,
       sandboxColorSettings,
+      sideScrollerOptions: {
+        includeJump: sideIncludeJump,
+        includeAttack: sideIncludeAttack,
+        includeIdle: sideIncludeIdle,
+      },
+      isometricOptions: {
+        movementMode: isoMovementMode,
+        includeJump: isoIncludeJump,
+        includeAttack: isoIncludeAttack,
+        includeIdle: isoIncludeIdle,
+      },
       backgroundPromptGuidance,
       frameExport: {
         normalized: true,
@@ -3967,7 +4119,10 @@ export default function Home() {
 
       const sheetsReady = gameMode === "isometric"
         ? isoSprites.length > 0 && isoSprites.filter((sprite) => sprite.generated).every((sprite) => Boolean(sprite.url))
-        : walkSpriteSheetUrl && jumpSpriteSheetUrl && attackSpriteSheetUrl && idleSpriteSheetUrl;
+        : getSideScrollerSheetOrder().every((type) => {
+            const sources = { walk: walkSpriteSheetUrl, jump: jumpSpriteSheetUrl, attack: attackSpriteSheetUrl, idle: idleSpriteSheetUrl };
+            return Boolean(sources[type]);
+          });
 
       if (!sheetsReady) {
         setPipelineCurrent("Generating sprite sheets");
@@ -3983,7 +4138,10 @@ export default function Home() {
 
       const cutoutsReady = gameMode === "isometric"
         ? isoSprites.length > 0 && isoSprites.filter((sprite) => sprite.url).every((sprite) => Boolean(sprite.bgRemovedUrl))
-        : walkBgRemovedUrl && jumpBgRemovedUrl && attackBgRemovedUrl && idleBgRemovedUrl;
+        : getSideScrollerSheetOrder().every((type) => {
+            const sources = { walk: walkBgRemovedUrl, jump: jumpBgRemovedUrl, attack: attackBgRemovedUrl, idle: idleBgRemovedUrl };
+            return Boolean(sources[type]);
+          });
 
       if (!cutoutsReady) {
         setPipelineCurrent("Removing sprite backgrounds");
@@ -4013,8 +4171,8 @@ export default function Home() {
 
   const stages = [
     { id: "character" as StageId, name: "Character", hint: "prompt -> portrait", icon: "person", done: Boolean(characterImageUrl), meta: characterCandidates.length ? `${characterCandidates.length}` : "new" },
-    { id: "sprites" as StageId, name: "Sprite sheets", hint: "walk . jump . atk", icon: "film", done: gameMode === "isometric" ? isoSprites.length > 0 && isoSprites.filter((sprite) => sprite.generated).every((sprite) => Boolean(sprite.url)) : Boolean(walkSpriteSheetUrl && jumpSpriteSheetUrl && attackSpriteSheetUrl), meta: gameMode === "isometric" ? `${isoSprites.filter((sprite) => sprite.url).length}` : "4x" },
-    { id: "bg-remove" as StageId, name: "Cut-out", hint: "bria transparency", icon: "eraser", done: gameMode === "isometric" ? isoSprites.some((sprite) => Boolean(sprite.bgRemovedUrl)) : Boolean(walkBgRemovedUrl && jumpBgRemovedUrl && attackBgRemovedUrl), meta: "alpha" },
+    { id: "sprites" as StageId, name: "Sprite sheets", hint: "walk . jump . atk", icon: "film", done: gameMode === "isometric" ? isoSprites.length > 0 && isoSprites.filter((sprite) => sprite.generated).every((sprite) => Boolean(sprite.url)) : getSideScrollerSheetOrder().every((type) => Boolean({ walk: walkSpriteSheetUrl, jump: jumpSpriteSheetUrl, attack: attackSpriteSheetUrl, idle: idleSpriteSheetUrl }[type])), meta: gameMode === "isometric" ? `${isoSprites.filter((sprite) => sprite.url).length}` : `${getSideScrollerSheetOrder().length}x` },
+    { id: "bg-remove" as StageId, name: "Cut-out", hint: "bria transparency", icon: "eraser", done: gameMode === "isometric" ? isoSprites.some((sprite) => Boolean(sprite.bgRemovedUrl)) : getSideScrollerSheetOrder().every((type) => Boolean({ walk: walkBgRemovedUrl, jump: jumpBgRemovedUrl, attack: attackBgRemovedUrl, idle: idleBgRemovedUrl }[type])), meta: "alpha" },
     { id: "frames" as StageId, name: "Frames", hint: "grid . tight bounds", icon: "grid", done: walkExtractedFrames.length > 0, meta: String(walkExtractedFrames.length || 0) },
     { id: "preview" as StageId, name: "Animation", hint: "fps & direction", icon: "play", done: walkExtractedFrames.length > 0, meta: `${fps}fps` },
     { id: "sandbox" as StageId, name: "Sandbox", hint: "playtest + map", icon: "gamepad", done: completedSteps.has(6), meta: gameMode === "isometric" ? "iso" : "2d" },
@@ -4249,9 +4407,10 @@ export default function Home() {
     : sheetMap[activeSheet];
   const activeFrames = activeSheetData.frames;
   const visibleFrame = activeFrames[currentFrameIndex % Math.max(1, activeFrames.length)];
+  const sideSheetOrder = getSideScrollerSheetOrder();
   const sheetPreviewItems = gameMode === "isometric"
     ? isoSpriteSpecs
-    : (["walk", "jump", "attack", "idle"] as const).map((sheet) => ({
+    : sideSheetOrder.map((sheet) => ({
         id: sheet,
         label: sheetMap[sheet].label,
         action: sheet,
@@ -4305,16 +4464,16 @@ export default function Home() {
     const DirectionIcon = directionIcon;
     return <DirectionIcon size={14} />;
   };
-  const requiredSheetCount = gameMode === "isometric" ? Math.max(1, isoSpriteSpecs.length) : 4;
+  const requiredSheetCount = gameMode === "isometric" ? Math.max(1, isoSpriteSpecs.length) : sideSheetOrder.length;
   const readySheetCount = gameMode === "isometric"
     ? isoSpriteSpecs.filter((sprite) => sprite.url).length
-    : (["walk", "jump", "attack", "idle"] as const).filter((sheet) => sheetMap[sheet].sheetUrl).length;
+    : sideSheetOrder.filter((sheet) => sheetMap[sheet].sheetUrl).length;
   const removedSheetCount = gameMode === "isometric"
     ? isoSpriteSpecs.filter((sprite) => sprite.bgRemovedUrl).length
-    : (["walk", "jump", "attack", "idle"] as const).filter((sheet) => sheetMap[sheet].bgUrl).length;
+    : sideSheetOrder.filter((sheet) => sheetMap[sheet].bgUrl).length;
   const totalFrames = gameMode === "isometric"
     ? isoSprites.reduce((sum, sprite) => sum + sprite.frames.length, 0)
-    : walkExtractedFrames.length + jumpExtractedFrames.length + attackExtractedFrames.length + idleExtractedFrames.length;
+    : sideSheetOrder.reduce((sum, sheet) => sum + sheetMap[sheet].frames.length, 0);
   const displayedCost = perImageEstimate
     ? characterCandidateCost + (readySheetCount * perImageEstimate) + (removedSheetCount * 0.02)
     : 0;
@@ -4489,7 +4648,18 @@ export default function Home() {
     }
     const reader = new FileReader();
     reader.onload = (event) => {
-      setInputImageUrl(String(event.target?.result || ""));
+      const url = String(event.target?.result || "");
+      setInputImageUrl(url);
+      if (url) {
+        const entry: RecentSourceImage = {
+          id: `source-${Date.now()}`,
+          label: file.name || "Uploaded source image",
+          url,
+          note: characterPrompt.trim(),
+          createdAt: new Date().toISOString(),
+        };
+        setRecentSourceImages((prev) => [entry, ...prev.filter((item) => item.url !== url)].slice(0, 18));
+      }
       setCharacterImageUrl(null);
       setCharacterSourceImageUrl(null);
       setCharacterCandidates([]);
@@ -4500,6 +4670,17 @@ export default function Home() {
 
   const openCharacterUpload = () => {
     document.getElementById("characterUpload")?.click();
+  };
+
+  const useRecentSourceImage = (image: RecentSourceImage) => {
+    setCharacterInputMode("image");
+    setInputImageUrl(image.url);
+    if (image.note && !characterPrompt.trim()) setCharacterPrompt(image.note);
+    setCharacterImageUrl(null);
+    setCharacterSourceImageUrl(null);
+    setCharacterCandidates([]);
+    setRecentImagesOpen(false);
+    setError(null);
   };
 
   const renderCharacterStage = () => (
@@ -4577,6 +4758,9 @@ export default function Home() {
           <div className="prompt-actions">
             <button className="btn ghost" onClick={() => setCharacterInputMode(characterInputMode === "text" ? "image" : "text")}>
               {characterInputMode === "text" ? "Use image" : "Use prompt"}
+            </button>
+            <button className="btn ghost" onClick={() => setRecentImagesOpen(true)} disabled={!recentSourceImages.length} title={recentSourceImages.length ? "Load a recent source image" : "No recent uploaded source images yet"}>
+              <History size={14} />Recent Images
             </button>
             {characterInputMode === "image" && (
               <>
@@ -5270,17 +5454,6 @@ export default function Home() {
 
   const renderInspector = () => (
     <aside className="inspect">
-      {gameMode === "isometric" && section("rig", "Isometric rig", (
-        <>
-          <div className="seg">
-            {(["4-way", "8-way"] as const).map((mode) => <button key={mode} className={isoMovementMode === mode ? "on" : ""} onClick={() => setIsoMovementMode(mode)}>{mode}</button>)}
-          </div>
-          {checkbox(isoIncludeJump, setIsoIncludeJump, "Include jump")}
-          {checkbox(isoIncludeAttack, setIsoIncludeAttack, "Include attack")}
-          {checkbox(isoIncludeIdle, setIsoIncludeIdle, "Include idle")}
-          <p className="field-note">Use Motion guidance below for movement steering. Map and player scale live in the sandbox controls.</p>
-        </>
-      ))}
       {section("generation", "Generation", (
         <>
           {field("Provider", (
@@ -5312,7 +5485,36 @@ export default function Home() {
             </div>
           ), spriteTimingEstimate ? `avg ${formatDuration(spriteTimingEstimate)}` : "pending runs")}
           <p className="field-note">Generation time estimates appear after this browser has completed matching runs.</p>
-          {field("Attack modifier", <input className="studio-input" value={attackPromptModifier} onChange={(event) => setAttackPromptModifier(event.target.value)} placeholder="ice slash, web shot..." />)}
+          {field("Sprite mode", (
+            <div className="seg">
+              <button className={gameMode === "side-scroller" ? "on" : ""} onClick={() => setGameMode("side-scroller")}>Side-scroller</button>
+              <button className={gameMode === "isometric" ? "on" : ""} onClick={() => setGameMode("isometric")}>Isometric</button>
+            </div>
+          ), gameMode === "isometric" ? "rpg" : "2d")}
+          {gameMode === "isometric" ? (
+            <div className="mode-control-stack">
+              <div className="seg">
+                {(["4-way", "8-way"] as const).map((mode) => <button key={mode} className={isoMovementMode === mode ? "on" : ""} onClick={() => setIsoMovementMode(mode)}>{mode}</button>)}
+              </div>
+              {checkbox(isoIncludeJump, setIsoIncludeJump, "Include jump")}
+              {checkbox(isoIncludeAttack, setIsoIncludeAttack, "Include attack")}
+              {checkbox(isoIncludeIdle, setIsoIncludeIdle, "Include idle")}
+              {field("Attack modifier", <input className="studio-input" value={attackPromptModifier} onChange={(event) => setAttackPromptModifier(event.target.value)} placeholder="ice slash, web shot..." />)}
+              <p className="field-note">Map and player scale live in the sandbox controls.</p>
+            </div>
+          ) : (
+            <div className="mode-control-stack">
+              <p className="field-note">Walk is always included. Optional sheets below are included in the batch and export flow.</p>
+              {checkbox(sideIncludeJump, setSideIncludeJump, "Include jump")}
+              {checkbox(sideIncludeAttack, setSideIncludeAttack, "Include attack")}
+              {checkbox(sideIncludeIdle, setSideIncludeIdle, "Include idle")}
+              {field("Attack modifier", <input className="studio-input" value={attackPromptModifier} onChange={(event) => setAttackPromptModifier(event.target.value)} placeholder="ice slash, web shot..." />)}
+            </div>
+          )}
+        </>
+      ))}
+      {section("motion", "Motion guidance", (
+        <>
           {checkbox(motionGuidanceEnabled, setMotionGuidanceEnabled, "Motion guidance")}
           {field("Motion guidance", (
             <textarea
@@ -5465,7 +5667,7 @@ export default function Home() {
             <div className="app-menu">
               <button onClick={() => { exportSessionJson(); setMainMenuOpen(false); }}>Save session</button>
               <button onClick={() => { sessionFileInputRef.current?.click(); setMainMenuOpen(false); }}>Load session</button>
-              <button onClick={() => { setSettingsOpen(true); setMainMenuOpen(false); }}>Settings</button>
+              <button onClick={() => { openSettings(); setMainMenuOpen(false); }}>Settings</button>
               <button onClick={() => { setThemeOpen(true); setMainMenuOpen(false); }}>Theme</button>
               <button onClick={() => { setHelpOpen(true); setMainMenuOpen(false); }}>About</button>
               <button onClick={() => { refreshCacheInfo(); setMainMenuOpen(false); }}>Refresh cache</button>
@@ -5497,7 +5699,7 @@ export default function Home() {
           <span><b>next call</b>{costEstimate ? `~${formatCost(costEstimate.perImage)}` : "~$0.08"}</span>
         </div>
         <button className="btn ghost" onClick={() => setThemeOpen((open) => !open)}><Palette size={15} />Theme</button>
-        <button className="btn ghost" onClick={() => setSettingsOpen((open) => !open)}><Settings size={15} />Settings</button>
+        <button className="btn ghost" onClick={() => (settingsOpen ? saveAndCloseSettings() : openSettings())}><Settings size={15} />Settings</button>
         <button className="btn ghost" onClick={() => setTweaksOpen((open) => !open)}>Tweaks</button>
         <button className="btn ghost" onClick={() => setExportModalOpen(true)}><Download size={15} />Export</button>
         <button className="btn primary" onClick={runPipeline} disabled={isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg}>
@@ -5619,6 +5821,40 @@ export default function Home() {
         </div>
       )}
 
+      {recentImagesOpen && (
+        <div className="modal-backdrop" onClick={() => setRecentImagesOpen(false)}>
+          <aside className="modal recent-images-modal" onClick={(event) => event.stopPropagation()}>
+            <div className="settings-title">
+              <div>
+                <b>Recent Images</b>
+                <span>Uploaded source images used for character generation</span>
+              </div>
+              <button className="icon-btn" onClick={() => setRecentImagesOpen(false)} title="Close recent images"><X size={18} /></button>
+            </div>
+            {recentSourceImages.length ? (
+              <div className="recent-image-grid">
+                {recentSourceImages.map((image) => (
+                  <button key={image.id} className="recent-image-card" onClick={() => useRecentSourceImage(image)} title="Use this source image">
+                    <img src={image.url} alt="" />
+                    <span><b>{image.label}</b><em>{new Date(image.createdAt).toLocaleString()}</em></span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="background-empty">
+                <ImageIcon size={24} />
+                <span>No uploaded character source images yet.</span>
+              </div>
+            )}
+            {recentSourceImages.length > 0 && (
+              <div className="button-row">
+                <button className="btn ghost" onClick={() => setRecentSourceImages([])}><Trash2 size={14} />Clear recent images</button>
+              </div>
+            )}
+          </aside>
+        </div>
+      )}
+
       {backgroundPickerOpen && (
         <div className="modal-backdrop" onClick={() => setBackgroundPickerOpen(false)}>
           <aside className="modal background-picker-modal" onClick={(event) => event.stopPropagation()}>
@@ -5698,11 +5934,14 @@ export default function Home() {
       )}
 
       {settingsOpen && (
-        <div className="modal-backdrop settings-backdrop" onClick={() => setSettingsOpen(false)}>
+        <div className="modal-backdrop settings-backdrop" onClick={cancelSettings}>
           <aside className="settings-panel settings-modal" onClick={(event) => event.stopPropagation()}>
             <div className="settings-title">
               <div><b>Settings</b><span>Runtime provider keys, paths, cache, and theme controls</span></div>
-              <button className="icon-btn" onClick={() => setSettingsOpen(false)} title="Close settings"><X size={18} /></button>
+              <div className="settings-actions">
+                <button className="icon-btn" onClick={cancelSettings} title="Cancel and revert unsaved settings edits"><X size={18} /></button>
+                <button className="icon-btn save" onClick={saveAndCloseSettings} title="Save and close settings"><Check size={18} /></button>
+              </div>
             </div>
 
             <section className="settings-section">
@@ -5720,12 +5959,22 @@ export default function Home() {
                         className="studio-input"
                         type="password"
                         value={providerKeys[provider.id]}
-                        onChange={(event) => setProviderKeys((prev) => ({ ...prev, [provider.id]: event.target.value }))}
+                        onChange={(event) => {
+                          setProviderKeys((prev) => ({ ...prev, [provider.id]: event.target.value }));
+                          setProviderKeyTests((prev) => ({ ...prev, [provider.id]: { state: "untested", message: "untested" } }));
+                        }}
                         placeholder={`Paste ${provider.label} API key for this server session`}
                       />
                       <div className="button-row">
                         <button className="btn" onClick={() => saveProviderKey(provider.id)}><KeyRound size={14} /> Set key</button>
                         <button className="btn ghost" onClick={() => clearProviderKey(provider.id)}><Trash2 size={14} /> Clear runtime</button>
+                      </div>
+                      <div className="provider-test-row">
+                        <button className="btn ghost test-key" onClick={() => testProviderKey(provider.id)} disabled={providerKeyTests[provider.id].state === "pending"}>test key</button>
+                        <span className={`provider-test-icon ${providerKeyTests[provider.id].state}`}>
+                          {providerKeyTests[provider.id].state === "passed" ? <CircleCheck size={16} /> : providerKeyTests[provider.id].state === "failed" ? <CircleX size={16} /> : <Circle size={16} />}
+                        </span>
+                        <em>{providerKeyTests[provider.id].message}</em>
                       </div>
                     </div>
                   );

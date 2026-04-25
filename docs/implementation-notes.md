@@ -58,6 +58,8 @@ Use these prompt categories:
 - Background guidance: scene/background generation only. Inject into side-scroller and isometric map prompts.
 - Regeneration guidance: selected retry only; append to motion guidance for sprite regenerations.
 
+See `docs/prompt-generation-flow.md` for the current exact route prompts, style-steering injection points, image-reference ordering, and full versus selected-regeneration flow.
+
 ## Provider Routing
 
 Generation requests should send both `provider` and `imageModel`. Routes normalize old `imageModel`-only payloads to `provider: "fal"` for compatibility.
@@ -88,3 +90,6 @@ Frame files are normalized during export. The client trims each extracted frame 
 - Sprite generation progress carries a run kind (`initial`, `regen`, `resume`) so the console can distinguish first batches from selected regeneration.
 - Completion alerts are non-modal, locally persisted, and optional; sound is generated with Web Audio rather than shipped as a binary asset.
 - The sandbox canvas should preserve its logical aspect ratio inside user-selected viewport presets. Scale sliders affect playtest rendering only unless explicitly exported as metadata.
+- Settings provider cards expose a lightweight key test. OpenAI validates against the public models endpoint; FAL validates authentication by checking a queue status endpoint and treating auth failures as bad keys.
+- Recent uploaded character source images are browser-local convenience history only. They are stored in `localStorage`, capped, and can be reloaded into image-to-style character generation.
+- The right inspector order is Generation, Motion guidance, Style/Sheet config, then session tools. Generation owns provider/model, sprite mode, mode-specific action toggles, and attack modifier.

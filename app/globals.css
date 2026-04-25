@@ -2542,6 +2542,12 @@ kbd {
   gap: 12px;
 }
 
+.settings-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .settings-title b,
 .about-brand b {
   display: block;
@@ -2570,6 +2576,11 @@ kbd {
 .icon-btn.mini {
   width: 28px;
   height: 28px;
+}
+
+.icon-btn.save {
+  color: var(--phos);
+  border-color: color-mix(in oklch, var(--phos) 60%, var(--hair));
 }
 
 .settings-section {
@@ -2610,6 +2621,44 @@ kbd {
   color: var(--phos);
 }
 
+.provider-test-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  color: var(--fg-3);
+  font-size: 11px;
+}
+
+.provider-test-row em {
+  color: var(--fg-3);
+  font-style: normal;
+}
+
+.provider-test-icon {
+  display: inline-grid;
+  place-items: center;
+  color: var(--fg-3);
+}
+
+.provider-test-icon.passed {
+  color: var(--phos);
+}
+
+.provider-test-icon.failed {
+  color: var(--rose);
+}
+
+.provider-test-icon.pending {
+  color: var(--cyan);
+  animation: phospulse 1s ease-in-out infinite;
+}
+
+.test-key {
+  min-height: 26px;
+  color: var(--fg-2);
+}
+
 .color-input {
   min-height: 34px;
   padding: 3px;
@@ -2640,7 +2689,8 @@ kbd {
 .stacked-control,
 .saved-style-list,
 .saved-style-manage,
-.sandbox-background-controls {
+.sandbox-background-controls,
+.mode-control-stack {
   display: grid;
   gap: 8px;
 }
@@ -2703,7 +2753,8 @@ kbd {
   gap: 14px;
 }
 
-.background-picker-grid {
+.background-picker-grid,
+.recent-image-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
   gap: 10px;
@@ -2711,7 +2762,12 @@ kbd {
   overflow: auto;
 }
 
-.background-choice {
+.recent-images-modal {
+  width: min(760px, calc(100vw - 40px));
+}
+
+.background-choice,
+.recent-image-card {
   display: grid;
   gap: 8px;
   padding: 8px;
@@ -2722,11 +2778,13 @@ kbd {
   background: var(--ink-0);
 }
 
-.background-choice:hover {
+.background-choice:hover,
+.recent-image-card:hover {
   border-color: color-mix(in oklch, var(--phos) 55%, var(--hair));
 }
 
-.background-choice img {
+.background-choice img,
+.recent-image-card img {
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
@@ -2734,12 +2792,19 @@ kbd {
   background: var(--ink-2);
 }
 
-.background-choice span {
+.recent-image-card img {
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+}
+
+.background-choice span,
+.recent-image-card span {
   display: grid;
   gap: 2px;
 }
 
-.background-choice em {
+.background-choice em,
+.recent-image-card em {
   color: var(--fg-3);
   font-style: normal;
   font-size: 10px;
