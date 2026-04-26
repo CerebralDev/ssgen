@@ -46,6 +46,7 @@ import {
   type ImageModel,
   type ProviderId,
 } from "./lib/provider-config";
+import { SS_GEN_STORAGE_KEYS } from "./lib/studio-preferences";
 
 // Dynamically import sandbox components to avoid SSR issues
 const PixiSandbox = lazy(() => import("./components/PixiSandbox"));
@@ -329,23 +330,7 @@ interface ExportOptions {
   includeTweaks: boolean;
 }
 
-const STORAGE_KEYS = {
-  savedStyles: "ssgen.savedCustomStyles.v1",
-  timing: "ssgen.generationTiming.v1",
-  imageProvider: "ssgen.imageProvider.v1",
-  defaultSaveLocation: "ssgen.defaultSaveLocation.v1",
-  fontScale: "ssgen.fontScale",
-  primaryFontColor: "ssgen.primaryFontColor",
-  mutedFontColor: "ssgen.mutedFontColor",
-  completionAlerts: "ssgen.completionAlerts",
-  completionSound: "ssgen.completionSound",
-  pipelineDocked: "ssgen.pipelineDocked",
-  sandboxViewportPreset: "ssgen.sandboxViewportPreset",
-  sandboxViewportWidth: "ssgen.sandboxViewportWidth",
-  sandboxViewportHeight: "ssgen.sandboxViewportHeight",
-  sandboxBackgroundMode: "ssgen.sandboxBackgroundMode",
-  recentSourceImages: "ssgen.recentSourceImages.v1",
-};
+const STORAGE_KEYS = SS_GEN_STORAGE_KEYS;
 
 const CHARACTER_SIZE_OPTIONS: Array<{ id: CharacterGenerationSize; label: string; detail: string }> = [
   { id: "512", label: "512", detail: "fast draft" },
@@ -1072,11 +1057,11 @@ export default function Home() {
     const savedBudgetSource = window.localStorage.getItem("ssgen.budgetSource");
     if (savedBudgetSource === "manual" || savedBudgetSource === "fal" || savedBudgetSource === "openai") setBudgetSource(savedBudgetSource);
 
-    const savedTheme = window.localStorage.getItem("ssgen.theme");
+    const savedTheme = window.localStorage.getItem(STORAGE_KEYS.theme);
     if (THEME_OPTIONS.some((theme) => theme.id === savedTheme)) setThemeId(savedTheme as ThemeId);
-    const savedFont = window.localStorage.getItem("ssgen.font");
+    const savedFont = window.localStorage.getItem(STORAGE_KEYS.font);
     if (FONT_OPTIONS.some((font) => font.id === savedFont)) setFontId(savedFont as FontId);
-    setFontOverrideEnabled(window.localStorage.getItem("ssgen.fontOverride") === "true");
+    setFontOverrideEnabled(window.localStorage.getItem(STORAGE_KEYS.fontOverride) === "true");
     const savedFontScale = Number(window.localStorage.getItem(STORAGE_KEYS.fontScale));
     if (Number.isFinite(savedFontScale) && savedFontScale >= 0.85 && savedFontScale <= 1.35) setFontScale(savedFontScale);
     const savedPrimaryFontColor = window.localStorage.getItem(STORAGE_KEYS.primaryFontColor);
@@ -1086,7 +1071,7 @@ export default function Home() {
     const savedProvider = window.localStorage.getItem(STORAGE_KEYS.imageProvider);
     if (savedProvider === "fal" || savedProvider === "openai") {
       setImageProvider(savedProvider);
-      const savedModel = window.localStorage.getItem("ssgen.imageModel.v1");
+      const savedModel = window.localStorage.getItem(STORAGE_KEYS.imageModel);
       const model = MODEL_OPTIONS[savedProvider].some((option) => option.id === savedModel)
         ? (savedModel as ImageModel)
         : defaultModelForProvider(savedProvider);
@@ -1164,11 +1149,11 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
-    window.localStorage.setItem("ssgen.theme", themeId);
+    window.localStorage.setItem(STORAGE_KEYS.theme, themeId);
   }, [themeId]);
 
   useEffect(() => {
-    window.localStorage.setItem("ssgen.font", fontId);
+    window.localStorage.setItem(STORAGE_KEYS.font, fontId);
   }, [fontId]);
 
   useEffect(() => {
@@ -1185,7 +1170,7 @@ export default function Home() {
 
   useEffect(() => {
     window.localStorage.setItem(STORAGE_KEYS.imageProvider, imageProvider);
-    window.localStorage.setItem("ssgen.imageModel.v1", imageModel);
+    window.localStorage.setItem(STORAGE_KEYS.imageModel, imageModel);
   }, [imageProvider, imageModel]);
 
   useEffect(() => {
@@ -1237,7 +1222,7 @@ export default function Home() {
   }, [generationTimings]);
 
   useEffect(() => {
-    window.localStorage.setItem("ssgen.fontOverride", String(fontOverrideEnabled));
+    window.localStorage.setItem(STORAGE_KEYS.fontOverride, String(fontOverrideEnabled));
   }, [fontOverrideEnabled]);
 
   useEffect(() => {
@@ -5743,6 +5728,7 @@ export default function Home() {
           <input ref={sessionFileInputRef} type="file" accept="application/json,.json" hidden onChange={(event) => importSessionJson(event.target.files?.[0])} />
         </div>
         <div className="mode-switch">
+          <a href="/parallax"><span className="dot" />Parallax Backgrounds</a>
           <button className={gameMode === "side-scroller" ? "on" : ""} onClick={() => setGameMode("side-scroller")}><span className="dot" />Side-scroller</button>
           <button className={gameMode === "isometric" ? "on" : ""} onClick={() => setGameMode("isometric")}><span className="dot" />Isometric . RPG</button>
         </div>
