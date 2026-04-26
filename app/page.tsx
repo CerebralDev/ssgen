@@ -46,6 +46,17 @@ import {
   type ImageModel,
   type ProviderId,
 } from "./lib/provider-config";
+import {
+  DEFAULT_FRAME_COUNTS,
+  DEFAULT_PLAYBACK_FPS,
+  getFrameCountForAction,
+  getSheetSpecForFrameCount,
+  type AnimationFrameCount,
+  type AspectRatio as SpriteAspectRatio,
+  type MotionTopology,
+  type ReferenceImageRole,
+  type SheetLayoutId,
+} from "./lib/sprite-prompt-system";
 
 // Dynamically import sandbox components to avoid SSR issues
 const PixiSandbox = lazy(() => import("./components/PixiSandbox"));
@@ -110,6 +121,8 @@ type SpriteGenerationRunKind = "initial" | "regen" | "resume";
 type SandboxViewportPreset = "fit" | "square" | "landscape" | "wide" | "portrait-768" | "landscape-1024" | "custom";
 type SandboxBackgroundMode = "default" | "custom";
 type SettingsTab = "filepaths" | "preferences" | "models" | "flow";
+type FrameCountOverride = "auto" | AnimationFrameCount;
+type SpriteReviewStatus = "pending" | "approved" | "needs-regen" | "rejected";
 
 interface BoundingBox {
   x: number;
@@ -124,6 +137,8 @@ interface Frame {
   y: number;
   width: number;
   height: number;
+  offsetX?: number;
+  offsetY?: number;
   // Bounding box of actual content (non-transparent pixels) within this frame
   contentBounds: BoundingBox;
 }
@@ -138,6 +153,32 @@ interface ExportFrameGroup {
   frames: Frame[];
   flipX: boolean;
   scaleMultiplier: number;
+}
+
+interface SpriteSheetMetadata {
+  action: IsoAction;
+  direction?: IsoDirection;
+  frameCount: AnimationFrameCount;
+  layout: SheetLayoutId;
+  cols: number;
+  rows: number;
+  aspectRatio: SpriteAspectRatio;
+  playbackFps: number;
+  prompt?: string;
+  referenceRoles: ReferenceImageRole[];
+  provider?: ProviderId;
+  model?: ImageModel;
+  generatedAt?: string;
+  reviewStatus: SpriteReviewStatus;
+  regenReasons: string[];
+  approvedAt?: string;
+  overrideContinued?: boolean;
+}
+
+interface SpriteGenerationResult {
+  imageUrl: string;
+  cachedUrl: string | null;
+  metadata: SpriteSheetMetadata;
 }
 
 interface IsoSprite {
@@ -156,7 +197,42 @@ interface IsoSprite {
   width?: number;
   height?: number;
   frames: Frame[];
+  frameCount: AnimationFrameCount;
+  layout: SheetLayoutId;
+  cols: number;
+  rows: number;
+  aspectRatio: SpriteAspectRatio;
+  playbackFps: number;
+  prompt?: string;
+  referenceRoles: ReferenceImageRole[];
+  reviewStatus: SpriteReviewStatus;
+  regenReasons: string[];
+  approvedAt?: string;
+  overrideContinued?: boolean;
 }
+
+type IsoSpriteSpec = Omit<
+  IsoSprite,
+  | "url"
+  | "bgRemovedUrl"
+  | "cachedUrl"
+  | "cachedBgUrl"
+  | "width"
+  | "height"
+  | "frames"
+  | "frameCount"
+  | "layout"
+  | "cols"
+  | "rows"
+  | "aspectRatio"
+  | "playbackFps"
+  | "prompt"
+  | "referenceRoles"
+  | "reviewStatus"
+  | "regenReasons"
+  | "approvedAt"
+  | "overrideContinued"
+>;
 
 interface CharacterCandidate {
   styleId: VisualStyleId;
@@ -173,6 +249,21 @@ interface SpriteGenerationProgress {
   currentLabel: string | null;
   completedLabels: string[];
   runKind: SpriteGenerationRunKind;
+}
+
+interface LockedFrameSet {
+  frames: Frame[];
+  lockedAt: string;
+  action: IsoAction;
+  label: string;
+  frameCount: number;
+}
+
+interface CharacterGenerationProgress {
+  total: number;
+  completed: number;
+  currentLabel: string | null;
+  completedLabels: string[];
 }
 
 interface FloatingPreview {
@@ -371,6 +462,75 @@ const SANDBOX_BACKGROUND_SWATCHES = [
 
 const NORMALIZED_FRAME_SIZE = 512;
 const NORMALIZED_FRAME_SAFE_SIZE = 448;
+
+const FRAME_COUNT_OPTIONS: AnimationFrameCount[] = [4, 6, 8];
+const FRAME_COUNT_OVERRIDE_OPTIONS: FrameCountOverride[] = ["auto", 4, 6, 8];
+const MOTION_TOPOLOGY_OPTIONS: MotionTopology[] = [
+  "biped",
+  "quadruped",
+  "arachnid",
+  "insectoid",
+  "serpent",
+  "flying",
+  "floating",
+  "mechanical",
+  "abstract",
+];
+const REGEN_REASONS = [
+  "wrong direction",
+  "weak motion",
+  "too stiff",
+  "too much deformation",
+  "wrong leg order",
+  "only two legs moving",
+  "identity drift",
+  "style drift",
+  "bad grid",
+  "bad background",
+  "bad scale",
+  "duplicated poses",
+  "frames not looping",
+  "wrong frame count",
+  "incorrect grid layout",
+  "missing frames",
+  "extra frames",
+];
+
+const REGEN_REASON_GUIDANCE: Record<string, string> = {
+  "wrong leg order":
+    "Wrong leg order: rebuild the walk cycle so the reading order alternates contact poses. Frame 1 right-side/near leg support contact, transfer pose, opposite left-side/far leg support contact, recovery back to frame 1. For 6 or 8 frames, keep the same right > transfer > left > transfer alternation through the loop. Do not repeat the same forward/support leg in every frame.",
+};
+
+const createSheetMetadata = (
+  action: IsoAction,
+  frameCount: AnimationFrameCount = DEFAULT_FRAME_COUNTS[action],
+  direction?: IsoDirection
+): SpriteSheetMetadata => {
+  const sheet = getSheetSpecForFrameCount(action, frameCount);
+  return {
+    action,
+    direction,
+    frameCount: sheet.frameCount,
+    layout: sheet.layout,
+    cols: sheet.cols,
+    rows: sheet.rows,
+    aspectRatio: sheet.aspectRatio,
+    playbackFps: sheet.playbackFps,
+    referenceRoles: [],
+    reviewStatus: action === "walk" ? "pending" : "approved",
+    regenReasons: [],
+  };
+};
+
+const createDefaultSideSheetMetadata = (): Record<IsoAction, SpriteSheetMetadata> => ({
+  walk: createSheetMetadata("walk"),
+  jump: createSheetMetadata("jump"),
+  attack: createSheetMetadata("attack"),
+  idle: createSheetMetadata("idle"),
+});
+
+const positionsForCountValue = (count: number) =>
+  Array.from({ length: Math.max(0, count - 1) }, (_, index) => ((index + 1) / count) * 100);
 
 const DEFAULT_SHADOW_SETTINGS: ShadowSettings = {
   width: 0.33,
@@ -625,14 +785,14 @@ const ISO_DIRECTION_LABELS: Record<IsoDirection, string> = {
   NW: "North West",
 };
 
-const ISO_BASE_GENERATED: Array<Omit<IsoSprite, "url" | "bgRemovedUrl" | "frames">> = [
+const ISO_BASE_GENERATED: IsoSpriteSpec[] = [
   { id: "walk-S", label: "Walk South", action: "walk", direction: "S", apiType: "walk-down", generated: true },
   { id: "walk-N", label: "Walk North", action: "walk", direction: "N", apiType: "walk-up", generated: true },
   { id: "walk-E", label: "Walk East", action: "walk", direction: "E", apiType: "walk-side", generated: true },
   { id: "walk-W", label: "Walk West", action: "walk", direction: "W", apiType: "walk-side", generated: false, sourceId: "walk-E", flipX: true },
 ];
 
-const ISO_DIAGONAL_GENERATED: Array<Omit<IsoSprite, "url" | "bgRemovedUrl" | "frames">> = [
+const ISO_DIAGONAL_GENERATED: IsoSpriteSpec[] = [
   { id: "walk-SE", label: "Walk South East", action: "walk", direction: "SE", apiType: "walk-down-right", generated: true },
   { id: "walk-SW", label: "Walk South West", action: "walk", direction: "SW", apiType: "walk-down-right", generated: false, sourceId: "walk-SE", flipX: true },
   { id: "walk-NE", label: "Walk North East", action: "walk", direction: "NE", apiType: "walk-up-right", generated: true },
@@ -659,12 +819,12 @@ function buildIsoSprites(options: {
   includeJump: boolean;
   includeAttack: boolean;
   includeIdle: boolean;
-}) {
+}): IsoSprite[] {
   const directions: IsoDirection[] = options.movementMode === "8-way"
     ? ["S", "N", "E", "W", "SE", "SW", "NE", "NW"]
     : ["S", "N", "E", "W"];
   const generatedDirections = directions.filter((direction) => !["W", "SW", "NW"].includes(direction));
-  const specs: Array<Omit<IsoSprite, "url" | "bgRemovedUrl" | "frames">> = [
+  const specs: IsoSpriteSpec[] = [
     ...ISO_BASE_GENERATED,
     ...(options.movementMode === "8-way" ? ISO_DIAGONAL_GENERATED : []),
   ];
@@ -697,7 +857,13 @@ function buildIsoSprites(options: {
     });
   }
 
-  return specs.map((spec) => ({ ...spec, url: null, bgRemovedUrl: null, frames: [] }));
+  return specs.map((spec) => ({
+    ...spec,
+    url: null,
+    bgRemovedUrl: null,
+    frames: [],
+    ...createSheetMetadata(spec.action, DEFAULT_FRAME_COUNTS[spec.action], spec.direction),
+  }));
 }
 
 function getGeneratedIsoCount(options: {
@@ -806,6 +972,16 @@ export default function Home() {
   const [sideIncludeJump, setSideIncludeJump] = useState(true);
   const [sideIncludeAttack, setSideIncludeAttack] = useState(true);
   const [sideIncludeIdle, setSideIncludeIdle] = useState(true);
+  const [globalFrameCount, setGlobalFrameCount] = useState<AnimationFrameCount>(4);
+  const [frameCountOverrides, setFrameCountOverrides] = useState<Record<IsoAction, FrameCountOverride>>({
+    walk: 4,
+    jump: 4,
+    attack: 4,
+    idle: 4,
+  });
+  const [motionTopology, setMotionTopology] = useState<MotionTopology>("biped");
+  const [walkApprovalOverride, setWalkApprovalOverride] = useState(false);
+  const [promptLedger, setPromptLedger] = useState<SpriteSheetMetadata[]>([]);
   const [motionGuidanceEnabled, setMotionGuidanceEnabled] = useState(false);
   const [promptEnhancement, setPromptEnhancement] = useState("");
   const [regeneratePromptEnhancement, setRegeneratePromptEnhancement] = useState("");
@@ -825,6 +1001,7 @@ export default function Home() {
   const [floatingPreview, setFloatingPreview] = useState<FloatingPreview | null>(null);
   const [attackPromptModifier, setAttackPromptModifier] = useState("");
   const [spriteGenerationProgress, setSpriteGenerationProgress] = useState<SpriteGenerationProgress | null>(null);
+  const [characterGenerationProgress, setCharacterGenerationProgress] = useState<CharacterGenerationProgress | null>(null);
   const [regeneratingCharacterStyleId, setRegeneratingCharacterStyleId] = useState<VisualStyleId | null>(null);
   const [showCancelGenerationConfirm, setShowCancelGenerationConfirm] = useState(false);
   const [cancelledGenerationSummary, setCancelledGenerationSummary] = useState<CancelledGenerationSummary | null>(null);
@@ -837,6 +1014,7 @@ export default function Home() {
   const [uploadDragActive, setUploadDragActive] = useState(false);
   const [selectedIsoSpriteId, setSelectedIsoSpriteId] = useState<string | null>(null);
   const [sheetPreviewModal, setSheetPreviewModal] = useState<{ label: string; src: string } | null>(null);
+  const [candidatePreviewIndex, setCandidatePreviewIndex] = useState<number | null>(null);
   const [defaultSaveLocation, setDefaultSaveLocation] = useState("");
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportOptions, setExportOptions] = useState<ExportOptions>(DEFAULT_EXPORT_OPTIONS);
@@ -854,6 +1032,7 @@ export default function Home() {
     openai: { state: "untested", message: "untested" },
   });
   const [providerKeyMessage, setProviderKeyMessage] = useState("");
+  const [lockedFrameSets, setLockedFrameSets] = useState<Record<string, LockedFrameSet>>({});
   const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
   const [cachedGalleryOpen, setCachedGalleryOpen] = useState(false);
   const [recentImagesOpen, setRecentImagesOpen] = useState(false);
@@ -865,6 +1044,16 @@ export default function Home() {
   const activeModelOptions = MODEL_OPTIONS[imageProvider];
   const modelSupportsQuality = supportsQuality(imageProvider, imageModel);
   const selectedProviderModelLabel = getModelLabel(imageProvider, imageModel);
+  const activeProviderKeyStatus = providerKeyStatus[imageProvider];
+  const activeProviderKeyTest = providerKeyTests[imageProvider];
+  const activeProviderConnected = Boolean(activeProviderKeyStatus?.configured && activeProviderKeyTest?.state === "passed");
+  const activeProviderStatusLabel = !activeProviderKeyStatus?.configured
+    ? "key needed"
+    : activeProviderKeyTest?.state === "failed"
+    ? "key failed"
+    : activeProviderKeyTest?.state === "passed"
+    ? "connected"
+    : "test needed";
   const motionGuidanceForRequest = motionGuidanceEnabled && promptEnhancement.trim() ? promptEnhancement.trim() : "";
   const characterTimingEstimate = averageTiming("character", characterGenerationSize);
   const spriteTimingEstimate = averageTiming("sprite", spriteGenerationSize);
@@ -873,6 +1062,71 @@ export default function Home() {
     customVisualStyle: visualStyleId === "custom" ? customVisualStyle : "",
     styleSteering: styleSteeringPrompt,
     styleReferenceImageUrl: styleReferenceImageUrl.trim() || undefined,
+  };
+  const resolveFrameCount = (action: IsoAction) =>
+    getFrameCountForAction(action, globalFrameCount, frameCountOverrides[action], motionTopology);
+  const applyGlobalFrameCount = (count: AnimationFrameCount) => {
+    setGlobalFrameCount(count);
+    setFrameCountOverrides({ walk: count, idle: count, jump: count, attack: count });
+  };
+  const applyAutoFrameCounts = () => {
+    setGlobalFrameCount(4);
+    setFrameCountOverrides({ walk: "auto", idle: "auto", jump: "auto", attack: "auto" });
+  };
+  const resolveSheetMetadata = (action: IsoAction, direction?: IsoDirection) =>
+    createSheetMetadata(action, resolveFrameCount(action), direction);
+  const addPromptLedgerEntry = (metadata: SpriteSheetMetadata) => {
+    setPromptLedger((prev) => [metadata, ...prev].slice(0, 80));
+  };
+  const applySideSheetMetadata = (action: IsoAction, metadata: SpriteSheetMetadata) => {
+    setSideSheetMetadata((prev) => ({ ...prev, [action]: metadata }));
+    if (action === activeSheet) setFps(metadata.playbackFps);
+    if (action === "walk") {
+      setWalkGridCols(metadata.cols);
+      setWalkGridRows(metadata.rows);
+      setWalkVerticalDividers(positionsForCountValue(metadata.cols));
+      setWalkHorizontalDividers(positionsForCountValue(metadata.rows));
+    }
+    if (action === "jump") {
+      setJumpGridCols(metadata.cols);
+      setJumpGridRows(metadata.rows);
+      setJumpVerticalDividers(positionsForCountValue(metadata.cols));
+      setJumpHorizontalDividers(positionsForCountValue(metadata.rows));
+    }
+    if (action === "attack") {
+      setAttackGridCols(metadata.cols);
+      setAttackGridRows(metadata.rows);
+      setAttackVerticalDividers(positionsForCountValue(metadata.cols));
+      setAttackHorizontalDividers(positionsForCountValue(metadata.rows));
+    }
+    if (action === "idle") {
+      setIdleGridCols(metadata.cols);
+      setIdleGridRows(metadata.rows);
+      setIdleVerticalDividers(positionsForCountValue(metadata.cols));
+      setIdleHorizontalDividers(positionsForCountValue(metadata.rows));
+    }
+  };
+  const updateSheetReview = (id: string, status: SpriteReviewStatus, reason?: string) => {
+    const approvedAt = status === "approved" ? new Date().toISOString() : undefined;
+    if (gameMode === "isometric") {
+      setIsoSprites((prev) => prev.map((sprite) => {
+        if (sprite.id !== id) return sprite;
+        const regenReasons = reason && !sprite.regenReasons.includes(reason)
+          ? [...sprite.regenReasons, reason]
+          : sprite.regenReasons;
+        return { ...sprite, reviewStatus: status, approvedAt, regenReasons };
+      }));
+    } else {
+      const action = id as IsoAction;
+      if (!["walk", "jump", "attack", "idle"].includes(action)) return;
+      setSideSheetMetadata((prev) => {
+        const current = prev[action];
+        const regenReasons = reason && !current.regenReasons.includes(reason)
+          ? [...current.regenReasons, reason]
+          : current.regenReasons;
+        return { ...prev, [action]: { ...current, reviewStatus: status, approvedAt, regenReasons } };
+      });
+    }
   };
   const defaultSheetGridState = (): SheetGridState => ({
     cols: 2,
@@ -889,7 +1143,10 @@ export default function Home() {
   };
   const spriteGenerationCancelledRef = useRef(false);
   const spriteGenerationControllerRef = useRef<AbortController | null>(null);
+  const characterGenerationCancelledRef = useRef(false);
+  const characterGenerationControllerRef = useRef<AbortController | null>(null);
   const pipelineLogRef = useRef<HTMLDivElement | null>(null);
+  const providerKeyInputRefs = useRef<Partial<Record<ProviderId, HTMLInputElement | null>>>({});
   const pendingIsoSpecsRef = useRef<IsoSprite[]>([]);
   const partialGeneratedSpritesRef = useRef<IsoSprite[]>([]);
   const pendingSideTypesRef = useRef<Array<"walk" | "jump" | "attack" | "idle">>([]);
@@ -934,6 +1191,7 @@ export default function Home() {
   const [jumpSpriteSheetUrl, setJumpSpriteSheetUrl] = useState<string | null>(null);
   const [attackSpriteSheetUrl, setAttackSpriteSheetUrl] = useState<string | null>(null);
   const [idleSpriteSheetUrl, setIdleSpriteSheetUrl] = useState<string | null>(null);
+  const [sideSheetMetadata, setSideSheetMetadata] = useState<Record<IsoAction, SpriteSheetMetadata>>(createDefaultSideSheetMetadata);
   const [isGeneratingSpriteSheet, setIsGeneratingSpriteSheet] = useState(false);
   const [isoSprites, setIsoSprites] = useState<IsoSprite[]>([]);
   const [isoGridSettings, setIsoGridSettings] = useState<Record<string, SheetGridState>>({});
@@ -1388,14 +1646,12 @@ export default function Home() {
     img.src = bgRemovedUrl;
   }, []);
 
-  const extractFramesFromUrl = useCallback((bgRemovedUrl: string): Promise<{ frames: Frame[]; width: number; height: number }> => {
+  const extractFramesFromUrl = useCallback((bgRemovedUrl: string, cols = 2, rows = 2): Promise<{ frames: Frame[]; width: number; height: number }> => {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = "anonymous";
       img.onload = () => {
         const frames: Frame[] = [];
-        const cols = 2;
-        const rows = 2;
         for (let row = 0; row < rows; row++) {
           for (let col = 0; col < cols; col++) {
             const startX = Math.round((col / cols) * img.naturalWidth);
@@ -1451,7 +1707,7 @@ export default function Home() {
     if (pending.length === 0) return;
     let cancelled = false;
     Promise.all(pending.map(async (sprite) => {
-      const extracted = await extractFramesFromUrl(sprite.bgRemovedUrl!);
+      const extracted = await extractFramesFromUrl(sprite.bgRemovedUrl!, sprite.cols, sprite.rows);
       return { id: sprite.id, ...extracted };
     }))
       .then((results) => {
@@ -1470,30 +1726,55 @@ export default function Home() {
     };
   }, [gameMode, isoSprites, extractFramesFromUrl]);
 
-  // Animation loop (uses walk frames for preview)
+  const getActivePreviewFrames = useCallback(() => {
+    const key = gameMode === "isometric" ? selectedIsoSpriteId || isoSprites[0]?.id || "" : activeSheet;
+    if (key && lockedFrameSets[key]?.frames.length) return lockedFrameSets[key].frames;
+    if (gameMode === "isometric") {
+      return isoSprites.find((sprite) => sprite.id === key)?.frames || [];
+    }
+    if (activeSheet === "jump") return jumpExtractedFrames;
+    if (activeSheet === "attack") return attackExtractedFrames;
+    if (activeSheet === "idle") return idleExtractedFrames;
+    return walkExtractedFrames;
+  }, [
+    activeSheet,
+    gameMode,
+    isoSprites,
+    selectedIsoSpriteId,
+    lockedFrameSets,
+    walkExtractedFrames,
+    jumpExtractedFrames,
+    attackExtractedFrames,
+    idleExtractedFrames,
+  ]);
+
+  // Animation loop uses the active sheet, not only walk.
   useEffect(() => {
-    if (!isPlaying || walkExtractedFrames.length === 0) return;
+    const frames = getActivePreviewFrames();
+    if (!isPlaying || frames.length === 0) return;
 
     const interval = setInterval(() => {
-      setCurrentFrameIndex((prev) => (prev + 1) % walkExtractedFrames.length);
+      const nextFrames = getActivePreviewFrames();
+      setCurrentFrameIndex((prev) => (prev + 1) % Math.max(1, nextFrames.length));
     }, 1000 / fps);
 
     return () => clearInterval(interval);
-  }, [isPlaying, fps, walkExtractedFrames.length]);
+  }, [isPlaying, fps, getActivePreviewFrames]);
 
   useEffect(() => {
     if (previewAutoplay) setIsPlaying(true);
   }, [previewAutoplay, activeSheet, selectedIsoSpriteId]);
 
-  // Draw current frame on canvas (uses walk frames for preview)
+  // Draw current frame on canvas for the active sheet.
   useEffect(() => {
-    if (walkExtractedFrames.length === 0 || !canvasRef.current) return;
+    const frames = getActivePreviewFrames();
+    if (frames.length === 0 || !canvasRef.current) return;
 
     const canvas = canvasRef.current;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const frame = walkExtractedFrames[currentFrameIndex];
+    const frame = frames[currentFrameIndex % Math.max(1, frames.length)];
     if (!frame) return;
 
     const img = new Image();
@@ -1512,7 +1793,7 @@ export default function Home() {
       }
     };
     img.src = frame.dataUrl;
-  }, [currentFrameIndex, walkExtractedFrames, direction]);
+  }, [currentFrameIndex, getActivePreviewFrames, direction]);
 
   // Keyboard controls for Step 5
   useEffect(() => {
@@ -1607,7 +1888,18 @@ export default function Home() {
       const response = await fetch("/api/provider-keys");
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Failed to read provider key status");
-      if (data.providers) setProviderKeyStatus(data.providers);
+      if (data.providers) {
+        setProviderKeyStatus(data.providers);
+        setProviderKeyTests((prev) => {
+          const next = { ...prev };
+          PROVIDER_OPTIONS.forEach((provider) => {
+            if (!data.providers[provider.id]?.configured) {
+              next[provider.id] = { state: "untested", message: "key needed" };
+            }
+          });
+          return next;
+        });
+      }
     } catch (err) {
       setProviderKeyMessage(err instanceof Error ? err.message : "Failed to read provider key status");
     }
@@ -1695,6 +1987,97 @@ export default function Home() {
     ]);
   };
 
+  const removeMatteLocally = (imageUrl: string): Promise<{ imageUrl: string; width: number; height: number }> =>
+    new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        const width = img.naturalWidth || img.width;
+        const height = img.naturalHeight || img.height;
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) {
+          reject(new Error("Could not create local cut-out canvas"));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const imageData = ctx.getImageData(0, 0, width, height);
+        const data = imageData.data;
+        const cornerIndexes = [0, width - 1, (height - 1) * width, (height * width) - 1].filter((index) => index >= 0);
+        const matte = cornerIndexes.reduce(
+          (sum, pixelIndex) => {
+            const offset = pixelIndex * 4;
+            return { r: sum.r + data[offset], g: sum.g + data[offset + 1], b: sum.b + data[offset + 2] };
+          },
+          { r: 0, g: 0, b: 0 }
+        );
+        const matteColor = {
+          r: matte.r / cornerIndexes.length,
+          g: matte.g / cornerIndexes.length,
+          b: matte.b / cornerIndexes.length,
+        };
+        const isMattePixel = (pixelIndex: number) => {
+          const offset = pixelIndex * 4;
+          if (data[offset + 3] < 24) return true;
+          const dr = data[offset] - matteColor.r;
+          const dg = data[offset + 1] - matteColor.g;
+          const db = data[offset + 2] - matteColor.b;
+          return Math.sqrt(dr * dr + dg * dg + db * db) <= 72;
+        };
+        const visited = new Uint8Array(width * height);
+        const queue: number[] = [];
+        for (let x = 0; x < width; x += 1) {
+          queue.push(x, (height - 1) * width + x);
+        }
+        for (let y = 1; y < height - 1; y += 1) {
+          queue.push(y * width, y * width + width - 1);
+        }
+        for (let cursor = 0; cursor < queue.length; cursor += 1) {
+          const pixelIndex = queue[cursor];
+          if (visited[pixelIndex] || !isMattePixel(pixelIndex)) continue;
+          visited[pixelIndex] = 1;
+          data[pixelIndex * 4 + 3] = 0;
+          const x = pixelIndex % width;
+          const y = Math.floor(pixelIndex / width);
+          if (x > 0) queue.push(pixelIndex - 1);
+          if (x < width - 1) queue.push(pixelIndex + 1);
+          if (y > 0) queue.push(pixelIndex - width);
+          if (y < height - 1) queue.push(pixelIndex + width);
+        }
+        ctx.putImageData(imageData, 0, 0);
+        resolve({ imageUrl: canvas.toDataURL("image/png"), width, height });
+      };
+      img.onerror = () => reject(new Error("Could not load image for local cut-out"));
+      img.src = imageUrl;
+    });
+
+  const removeBackgroundForSprite = async (imageUrl: string, spriteId: string, label: string) => {
+    if (imageProvider === "openai") {
+      addPipelineLog("Local matte cut-out", "info", label);
+      const result = await removeMatteLocally(imageUrl);
+      const cachedUrl = await cacheImage(result.imageUrl, spriteId, "background-removed");
+      return { ...result, imageUrl: cachedUrl || result.imageUrl, cachedUrl };
+    }
+
+    addPipelineLog("POST /api/remove-background", "info", label);
+    const response = await fetch("/api/remove-background", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ imageUrl }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `Failed to cut out ${label}`);
+    const cachedUrl = await cacheImage(result.imageUrl, spriteId, "background-removed");
+    return {
+      imageUrl: cachedUrl || result.imageUrl,
+      cachedUrl,
+      width: result.width,
+      height: result.height,
+    };
+  };
+
   const playCompletionSound = useCallback(() => {
     if (!completionSoundEnabled) return;
     try {
@@ -1727,6 +2110,12 @@ export default function Home() {
     playCompletionSound();
     window.setTimeout(() => setCompletionNotice((current) => (current?.id === id ? null : current)), 2100);
   }, [completionAlertsEnabled, playCompletionSound]);
+
+  const showTransientNotice = useCallback((title: string, detail = "Pipeline update") => {
+    const id = Date.now();
+    setCompletionNotice({ id, title, detail });
+    window.setTimeout(() => setCompletionNotice((current) => (current?.id === id ? null : current)), 2100);
+  }, []);
 
   const formatDuration = (durationMs: number) => {
     if (!Number.isFinite(durationMs)) return "pending";
@@ -1993,6 +2382,15 @@ export default function Home() {
     setSettingsOpen(true);
   };
 
+  const openProviderKeySettings = (provider: ProviderId = imageProvider) => {
+    setSettingsSnapshot(snapshotSettings());
+    setSettingsTab("models");
+    setSettingsOpen(true);
+    window.setTimeout(() => {
+      providerKeyInputRefs.current[provider]?.focus();
+    }, 50);
+  };
+
   const cancelSettings = () => {
     if (settingsSnapshot) {
       setProviderKeys(settingsSnapshot.providerKeys);
@@ -2028,20 +2426,48 @@ export default function Home() {
     }
   };
 
+  const testProviderKey = async (provider: ProviderId, keyOverride?: string) => {
+    setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "pending", message: "pending" } }));
+    setProviderKeyMessage("");
+    try {
+      const response = await fetch("/api/provider-keys/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider, key: keyOverride || providerKeys[provider] || undefined }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || data.error || "test failed");
+      setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "passed", message: data.message || "test passed" } }));
+      return true;
+    } catch (err) {
+      setProviderKeyTests((prev) => ({
+        ...prev,
+        [provider]: { state: "failed", message: err instanceof Error ? err.message : "test failed" },
+      }));
+      return false;
+    }
+  };
+
   const saveProviderKey = async (provider: ProviderId) => {
     setProviderKeyMessage("");
+    const keyToSave = providerKeys[provider].trim();
     try {
       const response = await fetch("/api/provider-keys", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider, key: providerKeys[provider] }),
+        body: JSON.stringify({ provider, key: keyToSave }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Failed to save provider key");
       if (data.providers) setProviderKeyStatus(data.providers);
       setProviderKeys((prev) => ({ ...prev, [provider]: "" }));
-      setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "untested", message: "untested" } }));
-      setProviderKeyMessage(`${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} key configured for this server session.`);
+      setProviderKeyMessage(`${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} key configured. Testing now...`);
+      const passed = await testProviderKey(provider, keyToSave);
+      setProviderKeyMessage(
+        passed
+          ? `${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} key configured and tested.`
+          : `${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} key saved, but the test failed.`
+      );
     } catch (err) {
       setProviderKeyMessage(err instanceof Error ? err.message : "Failed to save provider key");
     }
@@ -2058,30 +2484,10 @@ export default function Home() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Failed to clear provider key");
       if (data.providers) setProviderKeyStatus(data.providers);
-      setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "untested", message: "untested" } }));
+      setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "untested", message: "key needed" } }));
       setProviderKeyMessage(`${PROVIDER_OPTIONS.find((item) => item.id === provider)?.label || provider} runtime key cleared.`);
     } catch (err) {
       setProviderKeyMessage(err instanceof Error ? err.message : "Failed to clear provider key");
-    }
-  };
-
-  const testProviderKey = async (provider: ProviderId) => {
-    setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "pending", message: "pending" } }));
-    setProviderKeyMessage("");
-    try {
-      const response = await fetch("/api/provider-keys/test", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider, key: providerKeys[provider] || undefined }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.message || data.error || "test failed");
-      setProviderKeyTests((prev) => ({ ...prev, [provider]: { state: "passed", message: data.message || "test passed" } }));
-    } catch (err) {
-      setProviderKeyTests((prev) => ({
-        ...prev,
-        [provider]: { state: "failed", message: err instanceof Error ? err.message : "test failed" },
-      }));
     }
   };
 
@@ -2271,6 +2677,17 @@ export default function Home() {
         ...sprite,
         url: source?.url || null,
         cachedUrl: source?.cachedUrl || null,
+        frameCount: source?.frameCount || sprite.frameCount,
+        layout: source?.layout || sprite.layout,
+        cols: source?.cols || sprite.cols,
+        rows: source?.rows || sprite.rows,
+        aspectRatio: source?.aspectRatio || sprite.aspectRatio,
+        playbackFps: source?.playbackFps || sprite.playbackFps,
+        prompt: source?.prompt || sprite.prompt,
+        referenceRoles: source?.referenceRoles || sprite.referenceRoles,
+        reviewStatus: source?.reviewStatus || sprite.reviewStatus,
+        regenReasons: source?.regenReasons || sprite.regenReasons,
+        approvedAt: source?.approvedAt || sprite.approvedAt,
       };
     });
     setIsoSprites(mergedSprites);
@@ -2326,12 +2743,6 @@ export default function Home() {
     if (type === "jump" || type === "attack" || type === "idle") {
       addIfRemote(walkSpriteSheetUrl);
     }
-    if (type === "attack") {
-      addIfRemote(jumpSpriteSheetUrl);
-    }
-    if (type === "idle") {
-      addIfRemote(jumpSpriteSheetUrl);
-    }
 
     return refs.length ? refs : undefined;
   };
@@ -2342,12 +2753,20 @@ export default function Home() {
     referenceImageUrls,
     promptText,
     characterImageUrlOverride,
+    action,
+    direction,
+    spritePhase,
+    regenGuidance,
   }: {
     type: string;
     label: string;
     referenceImageUrls?: string[];
     promptText?: string;
     characterImageUrlOverride?: string;
+    action: IsoAction;
+    direction?: IsoDirection;
+    spritePhase?: "base-walk" | "action";
+    regenGuidance?: string;
   }) => {
     const controller = new AbortController();
     spriteGenerationControllerRef.current = controller;
@@ -2365,6 +2784,10 @@ export default function Home() {
         imageModel,
         gptImageQuality,
         generationSize: spriteGenerationSize,
+        frameCount: resolveFrameCount(action),
+        motionTopology,
+        spritePhase,
+        regenGuidance,
         ...visualStyleRequest,
         motionGuidance: promptText,
         motionGuidanceEnabled,
@@ -2390,9 +2813,31 @@ export default function Home() {
       durationMs: elapsedMs,
     });
     addPipelineLog(`${label} generated`, "success", `${cachedUrl ? "cached locally" : "remote image ready"} . ${formatDuration(elapsedMs)}`);
+    const fallbackMetadata = resolveSheetMetadata(action, direction);
+    const metadata: SpriteSheetMetadata = {
+      ...fallbackMetadata,
+      ...(data.sheet || {}),
+      action,
+      direction,
+      frameCount: data.frameCount || data.sheet?.frameCount || fallbackMetadata.frameCount,
+      layout: data.layout || data.sheet?.layout || fallbackMetadata.layout,
+      cols: data.cols || data.sheet?.cols || fallbackMetadata.cols,
+      rows: data.rows || data.sheet?.rows || fallbackMetadata.rows,
+      aspectRatio: data.aspectRatio || data.sheet?.aspectRatio || fallbackMetadata.aspectRatio,
+      playbackFps: data.playbackFps || data.sheet?.playbackFps || fallbackMetadata.playbackFps,
+      prompt: data.prompt,
+      referenceRoles: Array.isArray(data.referenceRoles) ? data.referenceRoles : [],
+      provider: data.provider || imageProvider,
+      model: data.model || imageModel,
+      generatedAt: new Date().toISOString(),
+      reviewStatus: action === "walk" ? "pending" : "approved",
+      regenReasons: [],
+    };
+    addPromptLedgerEntry(metadata);
     return {
       imageUrl: data.imageUrl as string,
       cachedUrl: cachedUrl || null,
+      metadata,
     };
   };
 
@@ -2416,6 +2861,13 @@ export default function Home() {
     }
 
     setError(null);
+    characterGenerationCancelledRef.current = false;
+    setCharacterGenerationProgress({
+      total: styleIds.length,
+      completed: 0,
+      currentLabel: VISUAL_STYLES.find((style) => style.id === styleIds[0])?.label || styleIds[0] || null,
+      completedLabels: [],
+    });
     if (mode === "replace-all") {
       setIsGeneratingCharacter(true);
       setCharacterImageUrl(null);
@@ -2425,8 +2877,12 @@ export default function Home() {
       setRegeneratingCharacterStyleId(styleIds[0] ?? null);
     }
 
+    const candidates: CharacterCandidate[] = [];
+
     try {
-      const candidates = await Promise.all(styleIds.map(async (styleId) => {
+      for (let index = 0; index < styleIds.length; index += 1) {
+        if (characterGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+        const styleId = styleIds[index];
         const style = VISUAL_STYLES.find((candidateStyle) => candidateStyle.id === styleId) || VISUAL_STYLES[0];
         const customStyleForRequest = style.id === "custom" ? customVisualStyle : "";
         const requestBody = characterInputMode === "image"
@@ -2435,9 +2891,13 @@ export default function Home() {
 
         addPipelineLog(`POST /api/generate-character`, "info", `${style.label} . ${activeProviderOption.label} / ${selectedProviderModelLabel}`);
         const startedAt = performance.now();
+        const controller = new AbortController();
+        characterGenerationControllerRef.current = controller;
+        setCharacterGenerationProgress((prev) => prev ? { ...prev, currentLabel: style.label } : prev);
         const response = await fetch("/api/generate-character", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify(requestBody),
         });
 
@@ -2460,7 +2920,7 @@ export default function Home() {
           durationMs: elapsedMs,
         });
         addPipelineLog(`${style.label} candidate ready`, "success", `${cachedUrl ? "cached locally" : "remote image ready"} . ${formatDuration(elapsedMs)}`);
-        return {
+        const candidate = {
           styleId: style.id,
           styleLabel: style.label,
           imageUrl: cachedUrl || data.imageUrl,
@@ -2468,16 +2928,22 @@ export default function Home() {
           width: data.width,
           height: data.height,
         };
-      }));
-
-      if (mode === "replace-all") {
-        setCharacterCandidates(candidates);
-      } else {
-        setCharacterCandidates((prev) =>
-          prev.map((candidate) =>
-            candidate.styleId === candidates[0]?.styleId ? candidates[0] : candidate
-          )
-        );
+        candidates.push(candidate);
+        if (mode === "replace-all") {
+          setCharacterCandidates((prev) => [...prev.filter((item) => item.styleId !== candidate.styleId), candidate]);
+        } else {
+          setCharacterCandidates((prev) =>
+            prev.map((item) =>
+              item.styleId === candidate.styleId ? candidate : item
+            )
+          );
+        }
+        setCharacterGenerationProgress({
+          total: styleIds.length,
+          completed: candidates.length,
+          currentLabel: styleIds[index + 1] ? VISUAL_STYLES.find((nextStyle) => nextStyle.id === styleIds[index + 1])?.label || styleIds[index + 1] : null,
+          completedLabels: candidates.map((candidateItem) => candidateItem.styleLabel),
+        });
       }
 
       if (
@@ -2495,10 +2961,16 @@ export default function Home() {
       );
       return candidates;
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to generate character");
-      addPipelineLog(err instanceof Error ? err.message : "Failed to generate character", "error");
+      if (isAbortLikeError(err) || characterGenerationCancelledRef.current) {
+        addPipelineLog("Character generation cancelled", "warn", `${candidates.length}/${styleIds.length} candidates completed`);
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to generate character");
+        addPipelineLog(err instanceof Error ? err.message : "Failed to generate character", "error");
+      }
       return null;
     } finally {
+      characterGenerationControllerRef.current = null;
+      setCharacterGenerationProgress(null);
       if (mode === "replace-all") {
         setIsGeneratingCharacter(false);
       } else {
@@ -2539,7 +3011,7 @@ export default function Home() {
     selectStage("sprites");
 
     try {
-      addPipelineLog("Sprite sheet generation started", "info", gameMode === "isometric" ? "isometric set" : "walk, jump, attack, idle");
+      addPipelineLog("Walk base generation started", "info", gameMode === "isometric" ? "isometric walk bases" : "side-scroller walk base");
       if (gameMode === "isometric") {
         const sessionId = `session-${Date.now()}`;
         setGenerationSessionId(sessionId);
@@ -2550,15 +3022,10 @@ export default function Home() {
           includeIdle: isoIncludeIdle,
         });
         const generatedSpecs = specs.filter((sprite) => sprite.generated);
-        const orderedSpecs = [
-          ...generatedSpecs.filter((sprite) => sprite.action === "walk"),
-          ...generatedSpecs.filter((sprite) => sprite.action === "jump"),
-          ...generatedSpecs.filter((sprite) => sprite.id === "attack-S"),
-          ...generatedSpecs.filter((sprite) => sprite.action === "attack" && sprite.id !== "attack-S"),
-          ...generatedSpecs.filter((sprite) => sprite.action === "idle"),
-        ];
+        const orderedSpecs = generatedSpecs.filter((sprite) => sprite.action === "walk");
         pendingIsoSpecsRef.current = orderedSpecs;
         beginSpriteGenerationProgress(orderedSpecs.map((sprite) => sprite.label));
+        showTransientNotice(`Generating 0/${orderedSpecs.length} sheets now`, "Walk base queue started");
         const generatedSprites: IsoSprite[] = [];
         for (let index = 0; index < orderedSpecs.length; index += 1) {
           if (spriteGenerationCancelledRef.current) {
@@ -2571,11 +3038,15 @@ export default function Home() {
             referenceImageUrls: getIsoReferenceUrls(sprite, generatedSprites),
             promptText: motionGuidanceForRequest,
             characterImageUrlOverride: spriteSourceImageUrl,
+            action: sprite.action,
+            direction: sprite.direction,
+            spritePhase: "base-walk",
           });
           generatedSprites.push({
             ...sprite,
             url: result.imageUrl,
             cachedUrl: result.cachedUrl,
+            ...result.metadata,
           });
           partialGeneratedSpritesRef.current = [...generatedSprites];
           commitIsoSprites(specs, generatedSprites);
@@ -2587,10 +3058,11 @@ export default function Home() {
         }
         commitIsoSprites(specs, generatedSprites);
       } else {
-        const sideTypes = getSideScrollerSheetOrder();
+        const sideTypes: Array<"walk" | "jump" | "attack" | "idle"> = ["walk"];
         const labels = sideTypes.map((type) => type[0].toUpperCase() + type.slice(1));
         pendingSideTypesRef.current = sideTypes;
         beginSpriteGenerationProgress(labels);
+        showTransientNotice(`Generating 0/${sideTypes.length} sheets now`, "Walk base queue started");
         const generated: Partial<Record<"walk" | "jump" | "attack" | "idle", string>> = {};
         for (let index = 0; index < sideTypes.length; index += 1) {
           if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
@@ -2601,19 +3073,22 @@ export default function Home() {
               ? undefined
               : type === "jump"
               ? generated.walk ? [generated.walk] : undefined
-              : [generated.walk, generated.jump].filter(Boolean) as string[];
+              : [generated.walk].filter(Boolean) as string[];
           const result = await generateSpriteAsset({
             type,
             label,
             referenceImageUrls,
             promptText: motionGuidanceForRequest,
             characterImageUrlOverride: spriteSourceImageUrl,
+            action: type,
+            spritePhase: "base-walk",
           });
           generated[type] = result.imageUrl;
           if (type === "walk") setWalkSpriteSheetUrl(result.imageUrl);
           if (type === "jump") setJumpSpriteSheetUrl(result.imageUrl);
           if (type === "attack") setAttackSpriteSheetUrl(result.imageUrl);
           if (type === "idle") setIdleSpriteSheetUrl(result.imageUrl);
+          applySideSheetMetadata(type, result.metadata);
           generatedSideResultsRef.current = { ...generated };
           pendingSideTypesRef.current = sideTypes.slice(index + 1);
           advanceSpriteGenerationProgress(label, labels[index + 1] || null);
@@ -2622,9 +3097,9 @@ export default function Home() {
 
       setCompletedSteps((prev) => new Set([...Array.from(prev), 1]));
       setCurrentStep(2);
-      addPipelineLog("Sprite sheets ready", "success", "Review the generated sheets before cut-out/background removal.");
+      addPipelineLog("Walk bases ready", "success", "Approve walk bases before generating jump, attack, and idle.");
       if (budgetSource === "fal") refreshFalBilling();
-      showCompletionNotice("Sprite Generation Complete", `${readySheetCount || requiredSheetCount} sheet${requiredSheetCount === 1 ? "" : "s"} ready`);
+      showCompletionNotice("Walk Base Generation Complete", "Review and approve the walk base sheets.");
       return true;
     } catch (err) {
       if (isAbortLikeError(err) || spriteGenerationCancelledRef.current) {
@@ -2653,6 +3128,151 @@ export default function Home() {
       return false;
     } finally {
       spriteGenerationControllerRef.current = null;
+      finishSpriteGenerationProgress();
+      setIsGeneratingSpriteSheet(false);
+    }
+  };
+
+  const walkBasesApproved = () => {
+    if (gameMode === "isometric") {
+      const requiredWalks = isoSprites.filter((sprite) => sprite.action === "walk" && sprite.generated);
+      return requiredWalks.length > 0 && requiredWalks.every((sprite) => sprite.url && sprite.reviewStatus === "approved");
+    }
+    return Boolean(walkSpriteSheetUrl && sideSheetMetadata.walk.reviewStatus === "approved");
+  };
+
+  const syncDerivedIsoSprites = (sprites: IsoSprite[]) =>
+    sprites.map((sprite) => {
+      if (!sprite.sourceId) return sprite;
+      const source = sprites.find((candidate) => candidate.id === sprite.sourceId);
+      if (!source) return sprite;
+      return {
+        ...sprite,
+        url: source.url,
+        cachedUrl: source.cachedUrl,
+        bgRemovedUrl: source.bgRemovedUrl,
+        cachedBgUrl: source.cachedBgUrl,
+        width: source.width,
+        height: source.height,
+        frames: source.frames,
+        frameCount: source.frameCount,
+        layout: source.layout,
+        cols: source.cols,
+        rows: source.rows,
+        aspectRatio: source.aspectRatio,
+        playbackFps: source.playbackFps,
+        prompt: source.prompt,
+        referenceRoles: source.referenceRoles,
+        reviewStatus: source.reviewStatus,
+        regenReasons: source.regenReasons,
+        approvedAt: source.approvedAt,
+        overrideContinued: source.overrideContinued,
+      };
+    });
+
+  const generateActionSheets = async (overrideWalkGate = false) => {
+    const spriteSourceImageUrl = characterSourceImageUrl;
+    if (!spriteSourceImageUrl) {
+      setError("A locked character image is required before generating action sheets.");
+      return false;
+    }
+    if (!overrideWalkGate && !walkBasesApproved()) {
+      setError("Approve the required walk bases before generating jump, attack, and idle.");
+      addPipelineLog("Action generation blocked", "warn", "Walk bases need approval first.");
+      return false;
+    }
+    if (overrideWalkGate) {
+      setWalkApprovalOverride(true);
+      addPipelineLog("Walk approval gate overridden", "warn", "Action generation continued without approved walk bases.");
+    }
+
+    setError(null);
+    setIsGeneratingSpriteSheet(true);
+    selectStage("sprites");
+    try {
+      if (gameMode === "isometric") {
+        let working = isoSprites.length ? isoSprites : buildIsoSprites({
+          movementMode: isoMovementMode,
+          includeJump: isoIncludeJump,
+          includeAttack: isoIncludeAttack,
+          includeIdle: isoIncludeIdle,
+        });
+        const orderedSpecs = [
+          ...working.filter((sprite) => sprite.generated && sprite.action === "jump"),
+          ...working.filter((sprite) => sprite.generated && sprite.id === "attack-S"),
+          ...working.filter((sprite) => sprite.generated && sprite.action === "attack" && sprite.id !== "attack-S"),
+          ...working.filter((sprite) => sprite.generated && sprite.action === "idle"),
+        ];
+        if (orderedSpecs.length === 0) {
+          setError("No optional action sheets are enabled.");
+          return false;
+        }
+        beginSpriteGenerationProgress(orderedSpecs.map((sprite) => sprite.label));
+        showTransientNotice(`Generating 0/${orderedSpecs.length} sheets now`, "Action queue started");
+        for (let index = 0; index < orderedSpecs.length; index += 1) {
+          if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+          const sprite = orderedSpecs[index];
+          setRegeneratingSpriteSheet(sprite.id);
+          const result = await generateSpriteAsset({
+            type: sprite.apiType,
+            label: sprite.label,
+            referenceImageUrls: getIsoReferenceUrls(sprite, working),
+            promptText: motionGuidanceForRequest,
+            characterImageUrlOverride: spriteSourceImageUrl,
+            action: sprite.action,
+            direction: sprite.direction,
+            spritePhase: "action",
+          });
+          working = syncDerivedIsoSprites(working.map((item) =>
+            item.id === sprite.id
+              ? { ...item, url: result.imageUrl, cachedUrl: result.cachedUrl, bgRemovedUrl: null, cachedBgUrl: null, frames: [], ...result.metadata, overrideContinued: overrideWalkGate }
+              : item
+          ));
+          setIsoSprites(working);
+          advanceSpriteGenerationProgress(sprite.label, orderedSpecs[index + 1]?.label || null);
+        }
+      } else {
+        const sideTypes = getSideScrollerSheetOrder().filter((type) => type !== "walk");
+        if (sideTypes.length === 0) {
+          setError("No optional action sheets are enabled.");
+          return false;
+        }
+        const labels = sideTypes.map((type) => type[0].toUpperCase() + type.slice(1));
+        beginSpriteGenerationProgress(labels);
+        showTransientNotice(`Generating 0/${sideTypes.length} sheets now`, "Action queue started");
+        for (let index = 0; index < sideTypes.length; index += 1) {
+          if (spriteGenerationCancelledRef.current) throw new DOMException("Cancelled", "AbortError");
+          const type = sideTypes[index];
+          const label = labels[index];
+          setRegeneratingSpriteSheet(type);
+          const result = await generateSpriteAsset({
+            type,
+            label,
+            referenceImageUrls: getSideScrollerReferenceUrls(type),
+            promptText: motionGuidanceForRequest,
+            characterImageUrlOverride: spriteSourceImageUrl,
+            action: type,
+            spritePhase: "action",
+          });
+          if (type === "jump") setJumpSpriteSheetUrl(result.imageUrl);
+          if (type === "attack") setAttackSpriteSheetUrl(result.imageUrl);
+          if (type === "idle") setIdleSpriteSheetUrl(result.imageUrl);
+          applySideSheetMetadata(type, { ...result.metadata, overrideContinued: overrideWalkGate });
+          advanceSpriteGenerationProgress(label, labels[index + 1] || null);
+        }
+      }
+      setCompletedSteps((prev) => new Set([...Array.from(prev), 1]));
+      setCurrentStep(2);
+      addPipelineLog("Action sheets ready", "success", "Jump, attack, and idle generation complete.");
+      if (budgetSource === "fal") refreshFalBilling();
+      showCompletionNotice("Action Generation Complete", "Action sheets are ready for cut-out and slicing.");
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to generate action sheets");
+      addPipelineLog(err instanceof Error ? err.message : "Failed to generate action sheets", "error");
+      return false;
+    } finally {
+      setRegeneratingSpriteSheet(null);
       finishSpriteGenerationProgress();
       setIsGeneratingSpriteSheet(false);
     }
@@ -2694,8 +3314,11 @@ export default function Home() {
             label: sprite.label,
             referenceImageUrls: getIsoReferenceUrls(sprite, generatedSprites),
             promptText: motionGuidanceForRequest,
+            action: sprite.action,
+            direction: sprite.direction,
+            spritePhase: sprite.action === "walk" ? "base-walk" : "action",
           });
-          generatedSprites.push({ ...sprite, url: result.imageUrl, cachedUrl: result.cachedUrl });
+          generatedSprites.push({ ...sprite, url: result.imageUrl, cachedUrl: result.cachedUrl, ...result.metadata });
           partialGeneratedSpritesRef.current = [...generatedSprites];
           const specs = buildIsoSprites({
             movementMode: isoMovementMode,
@@ -2733,10 +3356,11 @@ export default function Home() {
               ? undefined
               : type === "jump"
               ? existing.walk ? [existing.walk] : undefined
-              : [existing.walk, existing.jump].filter(Boolean) as string[];
+              : [existing.walk].filter(Boolean) as string[];
           const label = type[0].toUpperCase() + type.slice(1);
-          const result = await generateSpriteAsset({ type, label, referenceImageUrls: refs, promptText: motionGuidanceForRequest });
+          const result = await generateSpriteAsset({ type, label, referenceImageUrls: refs, promptText: motionGuidanceForRequest, action: type, spritePhase: type === "walk" ? "base-walk" : "action" });
           existing[type] = result.imageUrl;
+          applySideSheetMetadata(type, result.metadata);
           generatedSideResultsRef.current = { ...existing };
           pendingSideTypesRef.current = remaining.slice(index + 1);
           advanceSpriteGenerationProgress(label, remaining[index + 1] ? remaining[index + 1][0].toUpperCase() + remaining[index + 1].slice(1) : null);
@@ -2767,6 +3391,21 @@ export default function Home() {
     setShowCancelGenerationConfirm(false);
   };
 
+  const cancelActiveGeneration = () => {
+    if (isGeneratingCharacter || characterGenerationProgress) {
+      characterGenerationCancelledRef.current = true;
+      characterGenerationControllerRef.current?.abort();
+      addPipelineLog("Character queue cancellation requested", "warn");
+    }
+    if (isGeneratingSpriteSheet || spriteGenerationProgress) {
+      cancelSpriteGeneration();
+      addPipelineLog("Sprite queue cancellation requested", "warn");
+    }
+    if (isRemovingBg) {
+      addPipelineLog("Cut-out queue is already in progress", "warn", "It will stop after the current local/API operation finishes.");
+    }
+  };
+
   const regenerateSelectedSprites = async () => {
     const selectedIds = selectedGenerationIds;
     const spriteSourceImageUrl = characterSourceImageUrl;
@@ -2780,12 +3419,19 @@ export default function Home() {
     }
     setError(null);
     setIsGeneratingSpriteSheet(true);
+    const idsToGenerate = gameMode === "isometric"
+      ? selectedIds.reduce<string[]>((ids, id) => {
+          const sprite = isoSprites.find((item) => item.id === id);
+          const resolvedId = sprite && !sprite.generated && sprite.sourceId ? sprite.sourceId : id;
+          return ids.includes(resolvedId) ? ids : [...ids, resolvedId];
+        }, [])
+      : selectedIds;
     beginSpriteGenerationProgress(
-      selectedIds.map((id) => gameMode === "isometric" ? isoSprites.find((sprite) => sprite.id === id)?.label || id : id[0].toUpperCase() + id.slice(1)),
+      idsToGenerate.map((id) => gameMode === "isometric" ? isoSprites.find((sprite) => sprite.id === id)?.label || id : id[0].toUpperCase() + id.slice(1)),
       "regen"
     );
     try {
-      const extraGuidance = mergeGuidance(motionGuidanceForRequest, regeneratePromptEnhancement);
+      const extraGuidance = motionGuidanceForRequest;
       if (gameMode === "isometric") {
         let working = [...isoSprites];
         const specs = working.length ? working : buildIsoSprites({
@@ -2796,10 +3442,17 @@ export default function Home() {
         });
         working = specs;
         const generated: IsoSprite[] = working.filter((sprite) => sprite.url);
-        for (let index = 0; index < selectedIds.length; index += 1) {
-          const id = selectedIds[index];
+        selectedIds.forEach((id) => {
           const sprite = working.find((item) => item.id === id);
-          if (!sprite) continue;
+          if (sprite && !sprite.generated && sprite.sourceId) {
+            const source = working.find((item) => item.id === sprite.sourceId);
+            addPipelineLog("Mirrored direction queued via source", "info", `${sprite.label} will refresh from ${source?.label || sprite.sourceId}`);
+          }
+        });
+        for (let index = 0; index < idsToGenerate.length; index += 1) {
+          const id = idsToGenerate[index];
+          const sprite = working.find((item) => item.id === id);
+          if (!sprite || !sprite.generated) continue;
           setRegeneratingSpriteSheet(id);
           const result = await generateSpriteAsset({
             type: sprite.apiType,
@@ -2807,18 +3460,27 @@ export default function Home() {
             referenceImageUrls: getIsoReferenceUrls(sprite, generated),
             promptText: extraGuidance,
             characterImageUrlOverride: spriteSourceImageUrl,
+            action: sprite.action,
+            direction: sprite.direction,
+            spritePhase: sprite.action === "walk" ? "base-walk" : "action",
+            regenGuidance: regeneratePromptEnhancement,
           });
-          working = working.map((item) =>
-            item.id === id ? { ...item, url: result.imageUrl, cachedUrl: result.cachedUrl, bgRemovedUrl: null, cachedBgUrl: null, frames: [] } : item
-          );
-          generated.push({ ...sprite, url: result.imageUrl, cachedUrl: result.cachedUrl });
+          working = syncDerivedIsoSprites(working.map((item) =>
+            item.id === id ? { ...item, url: result.imageUrl, cachedUrl: result.cachedUrl, bgRemovedUrl: null, cachedBgUrl: null, frames: [], ...result.metadata } : item
+          ));
+          const updatedSprite = working.find((item) => item.id === id);
+          if (updatedSprite) {
+            const existingIndex = generated.findIndex((item) => item.id === id);
+            if (existingIndex >= 0) generated[existingIndex] = updatedSprite;
+            else generated.push(updatedSprite);
+          }
           setIsoSprites(working);
-          const nextId = selectedIds[index + 1];
+          const nextId = idsToGenerate[index + 1];
           advanceSpriteGenerationProgress(sprite.label, nextId ? working.find((item) => item.id === nextId)?.label || nextId : null);
         }
       } else {
-        for (let index = 0; index < selectedIds.length; index += 1) {
-          const type = selectedIds[index] as "walk" | "jump" | "attack" | "idle";
+        for (let index = 0; index < idsToGenerate.length; index += 1) {
+          const type = idsToGenerate[index] as "walk" | "jump" | "attack" | "idle";
           if (!["walk", "jump", "attack", "idle"].includes(type)) continue;
           const label = type[0].toUpperCase() + type.slice(1);
           setRegeneratingSpriteSheet(type);
@@ -2828,12 +3490,16 @@ export default function Home() {
             referenceImageUrls: getSideScrollerReferenceUrls(type),
             promptText: extraGuidance,
             characterImageUrlOverride: spriteSourceImageUrl,
+            action: type,
+            spritePhase: type === "walk" ? "base-walk" : "action",
+            regenGuidance: regeneratePromptEnhancement,
           });
           if (type === "walk") setWalkSpriteSheetUrl(result.imageUrl);
           if (type === "jump") setJumpSpriteSheetUrl(result.imageUrl);
           if (type === "attack") setAttackSpriteSheetUrl(result.imageUrl);
           if (type === "idle") setIdleSpriteSheetUrl(result.imageUrl);
-          const nextId = selectedIds[index + 1];
+          applySideSheetMetadata(type, result.metadata);
+          const nextId = idsToGenerate[index + 1];
           advanceSpriteGenerationProgress(label, nextId ? nextId[0].toUpperCase() + nextId.slice(1) : null);
         }
       }
@@ -3008,42 +3674,30 @@ export default function Home() {
       setIsRemovingBg(true);
 
       try {
-        addPipelineLog("POST /api/remove-background", "info", `${generatedSprites.length} isometric sprites`);
-        const responses = await Promise.all(
+        const results = await Promise.all(
           generatedSprites.map((sprite) =>
-            fetch("/api/remove-background", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ imageUrl: sprite.url }),
-            })
+            removeBackgroundForSprite(sprite.url as string, sprite.id, sprite.label)
           )
         );
-        const results = await Promise.all(responses.map((response) => response.json()));
-        for (let i = 0; i < responses.length; i++) {
-          if (!responses[i].ok) throw new Error(results[i].error || "Failed to remove background");
-        }
-        const cachedResults = await Promise.all(results.map((result, index) =>
-          cacheImage(result.imageUrl, generatedSprites[index].id, "background-removed")
-        ));
         const nextSprites = isoSprites.map((sprite) => {
           const idx = generatedSprites.findIndex((candidate) => candidate.id === sprite.id);
           if (idx >= 0) {
-            const bgRemovedUrl = cachedResults[idx] || results[idx].imageUrl;
+            const bgRemovedUrl = results[idx].imageUrl;
             return {
               ...sprite,
               bgRemovedUrl,
-              cachedBgUrl: cachedResults[idx],
+              cachedBgUrl: results[idx].cachedUrl,
               width: results[idx].width,
               height: results[idx].height,
             };
           }
           const source = generatedSprites.findIndex((candidate) => candidate.id === sprite.sourceId);
           if (source >= 0) {
-            const bgRemovedUrl = cachedResults[source] || results[source].imageUrl;
+            const bgRemovedUrl = results[source].imageUrl;
             return {
               ...sprite,
               bgRemovedUrl,
-              cachedBgUrl: cachedResults[source],
+              cachedBgUrl: results[source].cachedUrl,
               width: results[source].width,
               height: results[source].height,
             };
@@ -3097,28 +3751,9 @@ export default function Home() {
 
     try {
       const bgRemovalUrls = sideTypes.map((type) => sideSources[type] as string);
-      addPipelineLog("POST /api/remove-background", "info", sideTypes.join(", "));
-
-      const responses = await Promise.all(
-        bgRemovalUrls.map((url) =>
-          fetch("/api/remove-background", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ imageUrl: url }),
-          })
-        )
-      );
-
-      const results = await Promise.all(responses.map((r) => r.json()));
-
-      // Check for errors
-      for (let i = 0; i < responses.length; i++) {
-        if (!responses[i].ok) throw new Error(results[i].error || "Failed to remove background");
-      }
-
-      const cached = await Promise.all(sideTypes.map((type, index) => cacheImage(results[index].imageUrl, type, "background-removed")));
+      const results = await Promise.all(sideTypes.map((type, index) => removeBackgroundForSprite(bgRemovalUrls[index], type, type)));
       sideTypes.forEach((type, index) => {
-        const nextUrl = cached[index] || results[index].imageUrl;
+        const nextUrl = results[index].imageUrl;
         const dimensions = { width: results[index].width, height: results[index].height };
         if (type === "walk") {
           setWalkBgRemovedUrl(nextUrl);
@@ -3171,20 +3806,12 @@ export default function Home() {
           const source = sprite.url ? sprite : isoSprites.find((item) => item.id === sprite.sourceId);
           if (!source?.url) continue;
           setRegeneratingSpriteSheet(id);
-          addPipelineLog("POST /api/remove-background", "info", sprite.label);
-          const response = await fetch("/api/remove-background", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ imageUrl: source.url }),
-          });
-          const result = await response.json();
-          if (!response.ok) throw new Error(result.error || `Failed to cut out ${sprite.label}`);
-          const cachedUrl = await cacheImage(result.imageUrl, id, "background-removed");
-          const bgRemovedUrl = cachedUrl || result.imageUrl;
+          const result = await removeBackgroundForSprite(source.url, id, sprite.label);
+          const bgRemovedUrl = result.imageUrl;
           setIsoSprites((prev) => prev.map((candidate) => {
             const shouldUpdate = candidate.id === id || (candidate.sourceId === id && sprite.generated);
             return shouldUpdate
-              ? { ...candidate, bgRemovedUrl, cachedBgUrl: cachedUrl, width: result.width, height: result.height, frames: [] }
+              ? { ...candidate, bgRemovedUrl, cachedBgUrl: result.cachedUrl, width: result.width, height: result.height, frames: [] }
               : candidate;
           }));
           completed += 1;
@@ -3209,16 +3836,8 @@ export default function Home() {
           const source = sideSources[key];
           if (!source.url) continue;
           setRegeneratingSpriteSheet(key);
-          addPipelineLog("POST /api/remove-background", "info", source.label);
-          const response = await fetch("/api/remove-background", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ imageUrl: source.url }),
-          });
-          const result = await response.json();
-          if (!response.ok) throw new Error(result.error || `Failed to cut out ${source.label}`);
-          const cachedUrl = await cacheImage(result.imageUrl, key, "background-removed");
-          source.setUrl(cachedUrl || result.imageUrl);
+          const result = await removeBackgroundForSprite(source.url, key, source.label);
+          source.setUrl(result.imageUrl);
           source.setDimensions({ width: result.width, height: result.height });
           completed += 1;
         }
@@ -3878,15 +4497,15 @@ export default function Home() {
   const getFrameExportGroups = (): ExportFrameGroup[] => gameMode === "isometric"
     ? isoSprites.map((sprite) => ({
         prefix: `${sprite.action}/${sprite.direction.toLowerCase()}`,
-        frames: sprite.frames,
+        frames: lockedFrameSets[sprite.id]?.frames || sprite.frames,
         flipX: Boolean(sprite.flipX),
         scaleMultiplier: getIsometricExportScale(sprite),
       }))
     : [
-        { prefix: "walk", frames: walkExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.walk * sandboxPlayerScale },
-        { prefix: "jump", frames: jumpExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.jump * sandboxPlayerScale },
-        { prefix: "attack", frames: attackExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.attack * sandboxPlayerScale },
-        { prefix: "idle", frames: idleExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.idle * sandboxPlayerScale },
+        { prefix: "walk", frames: lockedFrameSets.walk?.frames || walkExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.walk * sandboxPlayerScale },
+        { prefix: "jump", frames: lockedFrameSets.jump?.frames || jumpExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.jump * sandboxPlayerScale },
+        { prefix: "attack", frames: lockedFrameSets.attack?.frames || attackExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.attack * sandboxPlayerScale },
+        { prefix: "idle", frames: lockedFrameSets.idle?.frames || idleExtractedFrames, flipX: false, scaleMultiplier: sideScrollerScales.idle * sandboxPlayerScale },
       ];
 
   const getNormalizedExportBaseScale = (groups: ExportFrameGroup[]) => {
@@ -3943,10 +4562,11 @@ export default function Home() {
       for (let index = 0; index < frames.length; index++) {
         const frame = frames[index];
         const frameNumber = String(index + 1).padStart(2, "0");
-        const filePrefix = prefix.split("/").pop() || prefix;
+        const [actionPart, directionPart] = prefix.split("/");
+        const filePrefix = `character_${actionPart}${directionPart ? `_${directionPart.toUpperCase()}` : ""}`;
         const dataUrl = await normalizeFrameForExport(frame, scaleMultiplier, baseScale, flipX);
         files.push({
-          name: `${prefix}/${filePrefix}-frame-${frameNumber}.png`,
+          name: `${prefix}/${filePrefix}_f${frameNumber}.png`,
           data: dataUrlToBytes(dataUrl),
         });
       }
@@ -3964,6 +4584,24 @@ export default function Home() {
   };
 
   const buildExportSettings = () => {
+    const lockedFrameSetSummary = Object.fromEntries(Object.entries(lockedFrameSets).map(([id, set]) => [
+      id,
+      {
+        lockedAt: set.lockedAt,
+        action: set.action,
+        label: set.label,
+        frameCount: set.frameCount,
+        processed: true,
+        frames: set.frames.map((frame, index) => ({
+          index: index + 1,
+          width: frame.width,
+          height: frame.height,
+          offsetX: frame.offsetX || 0,
+          offsetY: frame.offsetY || 0,
+          contentBounds: frame.contentBounds,
+        })),
+      },
+    ]));
     const settings = {
       mode: gameMode,
       fps,
@@ -3995,6 +4633,7 @@ export default function Home() {
         trim: "alpha-bounds",
         appliesSandboxPlayerScale: true,
         appliesPlaytestActionScales: true,
+        lockedFrameSets: lockedFrameSetSummary,
       },
       generation: {
         imageProvider,
@@ -4002,9 +4641,30 @@ export default function Home() {
         gptImageQuality,
         characterGenerationSize,
         spriteGenerationSize,
+        globalFrameCount,
+        frameCountOverrides,
+        motionTopology,
+        walkApprovalOverride,
         motionGuidanceEnabled,
         motionGuidance: motionGuidanceForRequest,
       },
+      sheetMetadata: gameMode === "isometric"
+        ? isoSprites.map((sprite) => ({
+            id: sprite.id,
+            action: sprite.action,
+            direction: sprite.direction,
+            frameCount: sprite.frameCount,
+            layout: sprite.layout,
+            cols: sprite.cols,
+            rows: sprite.rows,
+            aspectRatio: sprite.aspectRatio,
+            playbackFps: sprite.playbackFps,
+            reviewStatus: sprite.reviewStatus,
+            approvedAt: sprite.approvedAt,
+            regenReasons: sprite.regenReasons,
+          }))
+        : sideSheetMetadata,
+      promptLedger,
       customBgLayerOffsets,
       grid: {
         walk: { cols: walkGridCols, rows: walkGridRows, x: walkVerticalDividers, y: walkHorizontalDividers },
@@ -4020,6 +4680,9 @@ export default function Home() {
         visualStyle: settings.visualStyle,
         selectedVisualStyles: settings.selectedVisualStyles,
         generation: settings.generation,
+        sheetMetadata: settings.sheetMetadata,
+        promptLedger: settings.promptLedger,
+        frameExport: settings.frameExport,
         grid: settings.grid,
       };
     }
@@ -4147,7 +4810,9 @@ export default function Home() {
       if (!sheetsReady) {
         setPipelineCurrent("Generating sprite sheets");
         selectStage("sprites");
-        const generatedSheets = await generateSpriteSheet(activeCharacterSourceUrl || undefined);
+        const generatedSheets = readySheetCount > 0 && walkBasesApproved()
+          ? await generateActionSheets(false)
+          : await generateSpriteSheet(activeCharacterSourceUrl || undefined);
         if (!generatedSheets) {
           failPipelineActivity("Pipeline stopped during sprite sheets");
           return;
@@ -4203,6 +4868,7 @@ export default function Home() {
     walk: {
       label: getSheetLabel("walk"),
         fallback: null,
+      metadata: sideSheetMetadata.walk,
       url: walkBgRemovedUrl || walkSpriteSheetUrl,
       sheetUrl: walkSpriteSheetUrl,
       bgUrl: walkBgRemovedUrl,
@@ -4224,6 +4890,7 @@ export default function Home() {
     jump: {
       label: getSheetLabel("jump"),
         fallback: null,
+      metadata: sideSheetMetadata.jump,
       url: jumpBgRemovedUrl || jumpSpriteSheetUrl,
       sheetUrl: jumpSpriteSheetUrl,
       bgUrl: jumpBgRemovedUrl,
@@ -4245,6 +4912,7 @@ export default function Home() {
     attack: {
       label: getSheetLabel("attack"),
         fallback: null,
+      metadata: sideSheetMetadata.attack,
       url: attackBgRemovedUrl || attackSpriteSheetUrl,
       sheetUrl: attackSpriteSheetUrl,
       bgUrl: attackBgRemovedUrl,
@@ -4266,6 +4934,7 @@ export default function Home() {
     idle: {
       label: getSheetLabel("idle"),
         fallback: null,
+      metadata: sideSheetMetadata.idle,
       url: idleBgRemovedUrl || idleSpriteSheetUrl,
       sheetUrl: idleSpriteSheetUrl,
       bgUrl: idleBgRemovedUrl,
@@ -4387,12 +5056,13 @@ export default function Home() {
     ? {
         label: selectedIsoSprite.label,
         fallback: null,
+        metadata: selectedIsoSprite,
         url: selectedIsoSprite.bgRemovedUrl || selectedIsoSprite.url,
         sheetUrl: selectedIsoSprite.url,
         bgUrl: selectedIsoSprite.bgRemovedUrl,
         frames: selectedIsoSprite.frames,
-        gridCols: selectedIsoGrid?.cols || 2,
-        gridRows: selectedIsoGrid?.rows || 2,
+        gridCols: selectedIsoGrid?.cols || selectedIsoSprite.cols || 2,
+        gridRows: selectedIsoGrid?.rows || selectedIsoSprite.rows || 2,
         setGridCols: (cols: number) => updateIsoGridSetting(selectedIsoSprite.id, (current) => ({
           ...current,
           cols,
@@ -4413,8 +5083,8 @@ export default function Home() {
           dividersY,
           rows: dividersY.length + 1,
         })),
-        dividersX: selectedIsoGrid?.dividersX || [50],
-        dividersY: selectedIsoGrid?.dividersY || [50],
+        dividersX: selectedIsoGrid?.dividersX || positionsForCountValue(selectedIsoSprite.cols || 2),
+        dividersY: selectedIsoGrid?.dividersY || positionsForCountValue(selectedIsoSprite.rows || 2),
         dragX: (index: number, event: React.MouseEvent) => handleIsoDividerDrag(selectedIsoSprite.id, "x", index, event),
         dragY: (index: number, event: React.MouseEvent) => handleIsoDividerDrag(selectedIsoSprite.id, "y", index, event),
         dimensions: selectedIsoGrid?.dimensions || { width: selectedIsoSprite.width || 0, height: selectedIsoSprite.height || 0 },
@@ -4425,8 +5095,6 @@ export default function Home() {
         ref: isoSpriteSheetRef,
       }
     : sheetMap[activeSheet];
-  const activeFrames = activeSheetData.frames;
-  const visibleFrame = activeFrames[currentFrameIndex % Math.max(1, activeFrames.length)];
   const sideSheetOrder = getSideScrollerSheetOrder();
   const sheetPreviewItems = gameMode === "isometric"
     ? isoSpriteSpecs
@@ -4438,8 +5106,15 @@ export default function Home() {
         url: sheetMap[sheet].sheetUrl,
         bgRemovedUrl: sheetMap[sheet].bgUrl,
         frames: sheetMap[sheet].frames,
+        reviewStatus: sheetMap[sheet].metadata.reviewStatus,
+        frameCount: sheetMap[sheet].metadata.frameCount,
+        layout: sheetMap[sheet].metadata.layout,
+        cols: sheetMap[sheet].metadata.cols,
+        rows: sheetMap[sheet].metadata.rows,
       }));
   const activeSheetKey = selectedIsoSprite?.id || activeSheet;
+  const activeFrames = lockedFrameSets[activeSheetKey]?.frames || activeSheetData.frames;
+  const visibleFrame = activeFrames[currentFrameIndex % Math.max(1, activeFrames.length)];
   const activeSheetIndex = sheetPreviewItems.findIndex((item) => item.id === activeSheetKey);
   const selectSheetPreviewItem = (item: (typeof sheetPreviewItems)[number]) => {
     const sheet = item.action === "jump" ? "jump" : item.action === "attack" ? "attack" : item.action === "idle" ? "idle" : "walk";
@@ -4453,7 +5128,17 @@ export default function Home() {
     const nextIndex = (currentIndex + direction + sheetPreviewItems.length) % sheetPreviewItems.length;
     selectSheetPreviewItem(sheetPreviewItems[nextIndex]);
   };
-  const lockInActiveGrid = () => {
+  const lockInActiveGrid = async () => {
+    let framesToLock = activeFrames;
+    if (framesToLock.length === 0 && activeSheetData.bgUrl) {
+      const extracted = await extractFramesForSheetId(activeSheetKey);
+      framesToLock = extracted?.frames || framesToLock;
+    }
+    if (framesToLock.length > 0) {
+      setFramesForSheet(activeSheetKey, framesToLock, activeSheetData.dimensions, true);
+      addPipelineLog("Animation locked in", "success", `${activeSheetData.label} . ${framesToLock.length} frames`);
+      showCompletionNotice("Animation Locked In", `${activeSheetData.label} saved for sandbox and export`);
+    }
     if (selectedIsoSprite) {
       updateIsoGridSetting(selectedIsoSprite.id, (current) => ({ ...current, locked: true }));
     }
@@ -4512,6 +5197,171 @@ export default function Home() {
   const totalFrames = gameMode === "isometric"
     ? isoSprites.reduce((sum, sprite) => sum + sprite.frames.length, 0)
     : sideSheetOrder.reduce((sum, sheet) => sum + sheetMap[sheet].frames.length, 0);
+  const allRequiredWalkBasesApproved = walkBasesApproved();
+  const activeExpectedFrameCount = activeSheetData.metadata?.frameCount || activeSheetData.gridCols * activeSheetData.gridRows;
+  const activeFrameCountWarning = activeFrames.length > 0 && activeFrames.length !== activeExpectedFrameCount
+    ? `Expected ${activeExpectedFrameCount} frames, extracted ${activeFrames.length}.`
+    : null;
+  const currentRegenTargetId = selectedIsoSprite?.id || activeSheet;
+  const replaceGenerationSelection = (ids: string[]) => {
+    setSelectedGenerationIds(Array.from(new Set(ids)));
+  };
+  const selectGenerationAction = (action: IsoAction) => {
+    replaceGenerationSelection(sheetPreviewItems.filter((item) => item.action === action).map((item) => item.id));
+  };
+  const selectAllGenerations = () => {
+    replaceGenerationSelection(sheetPreviewItems.map((item) => item.id));
+  };
+  const appendRegenGuidance = (reason: string) => {
+    const guidance = REGEN_REASON_GUIDANCE[reason] || reason;
+    setRegeneratePromptEnhancement((prev) => {
+      const trimmed = prev.trim();
+      if (trimmed.includes(guidance)) return prev;
+      return trimmed ? `${trimmed}\n${guidance}` : guidance;
+    });
+  };
+  const applyRegenReason = (reason: string) => {
+    appendRegenGuidance(reason);
+    const ids = selectedGenerationIds.length ? selectedGenerationIds : [currentRegenTargetId];
+    ids.forEach((id) => updateSheetReview(id, "needs-regen", reason));
+  };
+  const setFramesForSheet = (
+    id: string,
+    frames: Frame[],
+    dimensions?: { width: number; height: number },
+    lock = false
+  ) => {
+    const item = sheetPreviewItems.find((candidate) => candidate.id === id);
+    const action = (item?.action || id) as IsoAction;
+    if (id === "walk") {
+      setWalkExtractedFrames(frames);
+      if (dimensions) setWalkSpriteSheetDimensions(dimensions);
+    } else if (id === "jump") {
+      setJumpExtractedFrames(frames);
+      if (dimensions) setJumpSpriteSheetDimensions(dimensions);
+    } else if (id === "attack") {
+      setAttackExtractedFrames(frames);
+      if (dimensions) setAttackSpriteSheetDimensions(dimensions);
+    } else if (id === "idle") {
+      setIdleExtractedFrames(frames);
+      if (dimensions) setIdleSpriteSheetDimensions(dimensions);
+    } else {
+      setIsoSprites((prev) => prev.map((sprite) =>
+        sprite.id === id
+          ? { ...sprite, frames, width: dimensions?.width ?? sprite.width, height: dimensions?.height ?? sprite.height }
+          : sprite.sourceId === id
+          ? { ...sprite, frames, width: dimensions?.width ?? sprite.width, height: dimensions?.height ?? sprite.height }
+          : sprite
+      ));
+    }
+    if (lock && item) {
+      setLockedFrameSets((prev) => ({
+        ...prev,
+        [id]: {
+          frames,
+          lockedAt: new Date().toISOString(),
+          action,
+          label: item.label,
+          frameCount: frames.length,
+        },
+      }));
+    }
+  };
+  const extractFramesForSheetId = async (id: string) => {
+    const item = sheetPreviewItems.find((candidate) => candidate.id === id);
+    if (!item) return null;
+    const src = item.bgRemovedUrl || item.url;
+    if (!src) return null;
+    const action = item.action as IsoAction;
+    const sideData = ["walk", "jump", "attack", "idle"].includes(id) ? sheetMap[action] : null;
+    const isoGrid = isoGridSettings[id];
+    const cols = sideData?.gridCols || isoGrid?.cols || item.cols || 2;
+    const rows = sideData?.gridRows || isoGrid?.rows || item.rows || 2;
+    const extracted = await extractFramesFromUrl(src, cols, rows);
+    setFramesForSheet(id, extracted.frames, { width: extracted.width, height: extracted.height });
+    return { id, count: extracted.frames.length, frames: extracted.frames };
+  };
+  const extractSelectedFrames = async () => {
+    const ids = selectedGenerationIds.length ? selectedGenerationIds : [activeSheetKey];
+    try {
+      const results = [];
+      for (const id of ids) {
+        const result = await extractFramesForSheetId(id);
+        if (result) results.push(result);
+      }
+      if (results.length === 0) {
+        setError("No selected sheet has a cut-out or generated image to extract.");
+        return;
+      }
+      setCompletedSteps((prev) => new Set([...Array.from(prev), 4]));
+      addPipelineLog("Frames extracted", "success", `${results.reduce((sum, item) => sum + item.count, 0)} frames from ${results.length} sheet${results.length === 1 ? "" : "s"}`);
+      showCompletionNotice("Frames Extracted", `${results.length} sheet${results.length === 1 ? "" : "s"} ready for preview`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to extract selected frames");
+    }
+  };
+  const commitActiveFrameList = (frames: Frame[], lock = false) => {
+    setFramesForSheet(activeSheetKey, frames, activeSheetData.dimensions, lock);
+    setCurrentFrameIndex((index) => Math.max(0, Math.min(index, Math.max(0, frames.length - 1))));
+  };
+  const moveActiveFrame = (index: number, delta: -1 | 1) => {
+    const nextIndex = index + delta;
+    if (nextIndex < 0 || nextIndex >= activeFrames.length) return;
+    const next = [...activeFrames];
+    const [frame] = next.splice(index, 1);
+    next.splice(nextIndex, 0, frame);
+    commitActiveFrameList(next);
+    setCurrentFrameIndex(nextIndex);
+  };
+  const duplicateActiveFrame = (index: number) => {
+    const frame = activeFrames[index];
+    if (!frame) return;
+    const next = [...activeFrames];
+    next.splice(index + 1, 0, { ...frame, contentBounds: { ...frame.contentBounds } });
+    commitActiveFrameList(next);
+    setCurrentFrameIndex(index + 1);
+  };
+  const deleteActiveFrame = (index: number) => {
+    if (activeFrames.length <= 1) return;
+    const next = activeFrames.filter((_, itemIndex) => itemIndex !== index);
+    commitActiveFrameList(next);
+  };
+  const shiftFramePixels = (frame: Frame, dx: number, dy: number) => new Promise<Frame>((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = frame.width || img.width;
+      canvas.height = frame.height || img.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        reject(new Error("Could not create frame tweak canvas"));
+        return;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, dx, dy);
+      const contentBounds = getContentBounds(ctx, canvas.width, canvas.height);
+      resolve({
+        ...frame,
+        dataUrl: canvas.toDataURL("image/png"),
+        offsetX: (frame.offsetX || 0) + dx,
+        offsetY: (frame.offsetY || 0) + dy,
+        contentBounds,
+      });
+    };
+    img.onerror = () => reject(new Error("Failed to load frame for tweaking"));
+    img.src = frame.dataUrl;
+  });
+  const nudgeActiveFrame = async (index: number, dx: number, dy: number) => {
+    const frame = activeFrames[index];
+    if (!frame) return;
+    try {
+      const shifted = await shiftFramePixels(frame, dx, dy);
+      const next = activeFrames.map((item, itemIndex) => (itemIndex === index ? shifted : item));
+      commitActiveFrameList(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to tweak frame position");
+    }
+  };
   const displayedCost = perImageEstimate
     ? characterCandidateCost + (readySheetCount * perImageEstimate) + (removedSheetCount * 0.02)
     : 0;
@@ -4540,8 +5390,10 @@ export default function Home() {
     .filter((file) => file.name.startsWith("character-") && file.relativePath.includes("/generated/"))
     .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
   const cutoutCount = removedSheetCount;
-  const pipelineBusy = isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg;
-  const pipelineSummary = spriteGenerationProgress
+  const pipelineBusy = isGeneratingCharacter || Boolean(characterGenerationProgress) || isGeneratingSpriteSheet || isRemovingBg;
+  const pipelineSummary = characterGenerationProgress
+    ? `Character queue . ${characterGenerationProgress.completed}/${characterGenerationProgress.total} candidates complete`
+    : spriteGenerationProgress
     ? `${spriteGenerationProgress.runKind === "regen" ? "Regen run" : spriteGenerationProgress.runKind === "resume" ? "Resume run" : "Initial batch"} . ${spriteGenerationProgress.completed}/${spriteGenerationProgress.total} sprite requests complete`
     : pipelineCurrent;
   const nextPipelineAction = !characterSourceImageUrl
@@ -4676,6 +5528,17 @@ export default function Home() {
   const styleExampleSrc = (styleId: VisualStyleId) => {
     const exampleFile = STYLE_EXAMPLES[styleId];
     return exampleFile ? `/api/style-example?file=${encodeURIComponent(exampleFile)}` : null;
+  };
+  const candidatePreview =
+    candidatePreviewIndex !== null && characterCandidates[candidatePreviewIndex]
+      ? characterCandidates[candidatePreviewIndex]
+      : null;
+  const stepCandidatePreview = (direction: -1 | 1) => {
+    if (!characterCandidates.length) return;
+    setCandidatePreviewIndex((current) => {
+      const base = current ?? 0;
+      return (base + direction + characterCandidates.length) % characterCandidates.length;
+    });
   };
 
   const handleUploadedImage = (file: File | undefined) => {
@@ -4930,11 +5793,21 @@ export default function Home() {
           </div>
         )}
         <div className="char-candidates">
-          {characterCandidates.map((candidate) => (
+          {characterCandidates.map((candidate, index) => (
             <div
               key={`${candidate.styleId}-${candidate.imageUrl}`}
               className={`candidate ${characterImageUrl === candidate.imageUrl ? "chosen" : ""}`}
             >
+              <button
+                className="candidate-preview-btn"
+                title={`Inspect ${candidate.styleLabel}`}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setCandidatePreviewIndex(index);
+                }}
+              >
+                <Eye size={14} />
+              </button>
               <button
                 className="candidate-main"
                 onClick={() => {
@@ -4991,7 +5864,20 @@ export default function Home() {
         <button className="btn ghost" onClick={() => addSlice("y")}>Add horizontal slice</button>
         <button className="btn ghost" onClick={() => removeSlice("x")}>Remove vertical slice</button>
         <button className="btn ghost" onClick={() => removeSlice("y")}>Remove horizontal slice</button>
-        <button className="btn ghost" onClick={() => generateSpriteSheet()} disabled={isGeneratingSpriteSheet}>Regenerate all</button>
+        <button className="btn primary" onClick={() => generateSpriteSheet()} disabled={isGeneratingSpriteSheet}>Generate Walk Bases</button>
+        <button className="btn" onClick={() => generateActionSheets(false)} disabled={isGeneratingSpriteSheet || !allRequiredWalkBasesApproved}>Generate Actions</button>
+        <button className="btn ghost" onClick={() => generateActionSheets(true)} disabled={isGeneratingSpriteSheet}>Override and continue</button>
+      </div>
+      <div className="walk-review-banner">
+        <span>Walk bases are the camera, scale, and motion anchors for later sheets.</span>
+        <b>{allRequiredWalkBasesApproved ? "Walk bases approved" : walkApprovalOverride ? "Approval overridden" : "Approval required"}</b>
+        <button className="btn ghost" onClick={() => {
+          if (gameMode === "isometric") {
+            isoSpriteSpecs.filter((sprite) => sprite.action === "walk" && sprite.generated).forEach((sprite) => updateSheetReview(sprite.id, "approved"));
+          } else {
+            updateSheetReview("walk", "approved");
+          }
+        }}>Approve All Walk Bases</button>
       </div>
 
       <div className={`sheet-tabs ${gameMode === "isometric" ? "iso-tab-matrix" : ""}`}>
@@ -5020,7 +5906,7 @@ export default function Home() {
         ) : (
           (["walk", "jump", "attack", "idle"] as const).map((sheet) => (
             <button key={sheet} className={`sheet-tab action-${sheet} ${activeSheet === sheet ? "on" : ""} ${sheetMap[sheet].sheetUrl ? "ready" : ""} ${selectedGenerationIds.includes(sheet) ? "regen-selected" : ""}`} onClick={() => setActiveSheet(sheet)} title={`${sheetMap[sheet].label} . ${sheetMap[sheet].gridCols}x${sheetMap[sheet].gridRows}`}>
-              <span className="sheet-tab-icon">{renderSheetActionIcon({ id: sheet, label: sheetMap[sheet].label, action: sheet, direction: "S", url: sheetMap[sheet].sheetUrl, bgRemovedUrl: sheetMap[sheet].bgUrl, frames: sheetMap[sheet].frames })}</span>
+              <span className="sheet-tab-icon">{renderSheetActionIcon({ id: sheet, label: sheetMap[sheet].label, action: sheet, direction: "S", url: sheetMap[sheet].sheetUrl, bgRemovedUrl: sheetMap[sheet].bgUrl, frames: sheetMap[sheet].frames, reviewStatus: sheetMap[sheet].metadata.reviewStatus, frameCount: sheetMap[sheet].metadata.frameCount, layout: sheetMap[sheet].metadata.layout, cols: sheetMap[sheet].metadata.cols, rows: sheetMap[sheet].metadata.rows })}</span>
               <span className="sheet-tab-label">{sheetMap[sheet].label}</span>
               <span className="num">{sheetMap[sheet].gridCols}x{sheetMap[sheet].gridRows}</span>
             </button>
@@ -5035,6 +5921,11 @@ export default function Home() {
             <h3>{isGeneratingSpriteSheet ? "Generating sequentially" : cancelledGenerationSummary ? "Queue paused" : "Generated sheets"}</h3>
           </div>
           <div className="button-row">
+            <div className="regen-reason-grid queue-reasons">
+              {REGEN_REASONS.slice(0, 9).map((reason) => (
+                <button key={reason} className="btn ghost mini" onClick={() => applyRegenReason(reason)}>{reason}</button>
+              ))}
+            </div>
             <input
               className="studio-input regen-input"
               value={regeneratePromptEnhancement}
@@ -5043,6 +5934,7 @@ export default function Home() {
             />
             <button className={`btn ${selectedGenerationIds.length ? "primary" : ""}`} onClick={regenerateSelectedSprites} disabled={isGeneratingSpriteSheet || selectedGenerationIds.length === 0}>Regenerate selected</button>
             <button className={`btn ${selectedGenerationIds.length ? "secondary-action" : ""}`} onClick={cutoutSelectedSprites} disabled={isGeneratingSpriteSheet || isRemovingBg || selectedGenerationIds.length === 0}>Cutout selected</button>
+            <button className="btn ghost" onClick={extractSelectedFrames} disabled={isGeneratingSpriteSheet || isRemovingBg || (!selectedGenerationIds.length && !activeSheetData.bgUrl)}>Extract frames</button>
             {isGeneratingSpriteSheet && <button className="btn danger" onClick={() => setShowCancelGenerationConfirm(true)}>Cancel queue</button>}
             {cancelledGenerationSummary && (
               <>
@@ -5055,6 +5947,13 @@ export default function Home() {
         {cancelledGenerationSummary && (
           <p className="queue-note">{cancelledGenerationSummary.completed} complete, {cancelledGenerationSummary.remaining} pending. Resume keeps completed sheets; reset returns to character options with candidates intact.</p>
         )}
+        <div className="sheet-selection-actions">
+          <button className="btn ghost mini" onClick={() => selectGenerationAction("walk")}>Select all walk</button>
+          <button className="btn ghost mini" onClick={() => selectGenerationAction("jump")}>Select all jump</button>
+          <button className="btn ghost mini" onClick={() => selectGenerationAction("attack")}>Select all attack</button>
+          <button className="btn ghost mini" onClick={selectAllGenerations}>Select all</button>
+          <button className="btn ghost mini" onClick={() => replaceGenerationSelection([])}>Clear selection</button>
+        </div>
         <div className="sheet-preview-grid">
           {sheetPreviewItems.map((item) => {
             const sheet = item.action === "jump" ? "jump" : item.action === "attack" ? "attack" : item.action === "idle" ? "idle" : "walk";
@@ -5078,8 +5977,15 @@ export default function Home() {
                 {src ? <img src={src} alt={item.label} style={{ transform: "flipX" in item && item.flipX ? "scaleX(-1)" : undefined }} /> : <span className="preview-pending">{pending ? <i className="phos-loader" /> : status}</span>}
                 <div className="sheet-preview-meta">
                   <b>{item.label}</b>
-                  <span>{status}</span>
+                  <span>{status} . {(item as typeof item & { frameCount?: AnimationFrameCount; cols?: number; rows?: number }).frameCount || 4}f {(item as typeof item & { cols?: number; rows?: number }).cols || 2}x{(item as typeof item & { cols?: number; rows?: number }).rows || 2}</span>
                 </div>
+                {item.action === "walk" && (
+                  <div className="review-row" onClick={(event) => event.stopPropagation()}>
+                    <span className={`review-pill ${((item as typeof item & { reviewStatus?: SpriteReviewStatus }).reviewStatus || "pending")}`}>{(item as typeof item & { reviewStatus?: SpriteReviewStatus }).reviewStatus || "pending"}</span>
+                    <button className="btn ghost mini" onClick={() => updateSheetReview(item.id, "approved")}>Approve</button>
+                    <button className="btn ghost mini" onClick={() => updateSheetReview(item.id, "needs-regen", regeneratePromptEnhancement.trim() || "needs regen")}>Needs regen</button>
+                  </div>
+                )}
                 <button
                   className="sheet-goto"
                   title={`Preview ${item.label}`}
@@ -5101,9 +6007,11 @@ export default function Home() {
           <div className="sheet-canvas-head">
             <h3>{activeSheetData.label} . sheet</h3>
             <div>
-              <span className="sheet-dims">{activeSheetData.dimensions.width || 1024} x {activeSheetData.dimensions.height || 1024}</span>
-              <span className="pill"><span className="pd" />{activeSheetData.bgUrl ? "bg-removed" : "source"}</span>
-            </div>
+            <span className="sheet-dims">{activeSheetData.dimensions.width || 1024} x {activeSheetData.dimensions.height || 1024}</span>
+            <span className="pill"><span className="pd" />{activeSheetData.bgUrl ? "bg-removed" : "source"}</span>
+            <span className="pill">{activeSheetData.metadata.frameCount}f . {activeSheetData.metadata.layout}</span>
+            {activeFrameCountWarning && <span className="pill warn">{activeFrameCountWarning}</span>}
+          </div>
           </div>
           <div className="sheet-toolrow">
             <button className="btn ghost" onClick={() => autoGridActiveSheet()}>Auto grid</button>
@@ -5195,13 +6103,27 @@ export default function Home() {
           <h3>Extracted frames</h3>
           <div className="frames-thumbs">
             {(activeFrames.length ? activeFrames : Array.from({ length: activeSheetData.gridCols * activeSheetData.gridRows })).map((frame, index) => (
-              <button key={index} className={`frame-thumb ${index === currentFrameIndex % Math.max(1, activeFrames.length) ? "active" : ""}`} onClick={() => {
-                setCurrentFrameIndex(index);
-                setIsPlaying(false);
-              }}>
-                <span>{String(index + 1).padStart(2, "0")}</span>
-                {frame && typeof frame === "object" && "dataUrl" in frame ? <img src={(frame as Frame).dataUrl} alt="" /> : <i />}
-              </button>
+              <div key={index} className="frame-thumb-wrap">
+                <button className={`frame-thumb ${index === currentFrameIndex % Math.max(1, activeFrames.length) ? "active" : ""}`} onClick={() => {
+                  setCurrentFrameIndex(index);
+                  setIsPlaying(false);
+                }}>
+                  <span>{String(index + 1).padStart(2, "0")}</span>
+                  {frame && typeof frame === "object" && "dataUrl" in frame ? <img src={(frame as Frame).dataUrl} alt="" /> : <i />}
+                </button>
+                {activeFrames.length > 0 && (
+                  <div className="frame-tools">
+                    <button className="icon-btn mini" title="Move frame left" onClick={() => moveActiveFrame(index, -1)} disabled={index === 0}><ArrowLeft size={12} /></button>
+                    <button className="icon-btn mini" title="Move frame right" onClick={() => moveActiveFrame(index, 1)} disabled={index >= activeFrames.length - 1}><ArrowRight size={12} /></button>
+                    <button className="icon-btn mini" title="Nudge frame up" onClick={() => nudgeActiveFrame(index, 0, -2)}><ArrowUp size={12} /></button>
+                    <button className="icon-btn mini" title="Nudge frame down" onClick={() => nudgeActiveFrame(index, 0, 2)}><ArrowDown size={12} /></button>
+                    <button className="icon-btn mini" title="Nudge frame left" onClick={() => nudgeActiveFrame(index, -2, 0)}><ArrowLeft size={12} /></button>
+                    <button className="icon-btn mini" title="Nudge frame right" onClick={() => nudgeActiveFrame(index, 2, 0)}><ArrowRight size={12} /></button>
+                    <button className="icon-btn mini" title="Duplicate frame" onClick={() => duplicateActiveFrame(index)}>+</button>
+                    <button className="icon-btn mini danger" title="Delete frame" onClick={() => deleteActiveFrame(index)} disabled={activeFrames.length <= 1}>x</button>
+                  </div>
+                )}
+              </div>
             ))}
           </div>
         </section>
@@ -5248,6 +6170,13 @@ export default function Home() {
     ...transientBackgroundAssets,
     ...sandboxBackgroundAssets.filter((asset) => !transientBackgroundAssets.some((current) => current.previewUrl === asset.previewUrl)),
   ];
+  const sandboxIsoSprites = isoSprites.map((sprite) => lockedFrameSets[sprite.id]?.frames?.length
+    ? { ...sprite, frames: lockedFrameSets[sprite.id].frames }
+    : sprite);
+  const sandboxWalkFrames = lockedFrameSets.walk?.frames || walkExtractedFrames;
+  const sandboxJumpFrames = lockedFrameSets.jump?.frames || jumpExtractedFrames;
+  const sandboxAttackFrames = lockedFrameSets.attack?.frames || attackExtractedFrames;
+  const sandboxIdleFrames = lockedFrameSets.idle?.frames || idleExtractedFrames;
 
   const renderSandboxStage = () => (
     <div className="sandbox-stage">
@@ -5260,7 +6189,7 @@ export default function Home() {
           <Suspense fallback={<div className="full-loader"><span className="phos-loader big" /><p>loading sandbox</p></div>}>
             {gameMode === "isometric" ? (
               <IsometricSandbox
-                sprites={isoSprites}
+                sprites={sandboxIsoSprites}
                 movementMode={isoMovementMode}
                 fps={fps}
                 mapUrl={activeIsometricMapUrl}
@@ -5272,20 +6201,20 @@ export default function Home() {
                 backgroundColor={sandboxColorSettings.color}
                 backgroundTone={{ color: sandboxColorSettings.tone >= 0 ? "#ffffff" : "#000000", opacity: Math.min(0.65, Math.abs(sandboxColorSettings.tone)) }}
                 night={sandboxColorSettings.night}
-                walkDownFrames={walkExtractedFrames}
-                walkUpFrames={jumpExtractedFrames}
-                walkLeftFrames={attackExtractedFrames}
+                walkDownFrames={sandboxWalkFrames}
+                walkUpFrames={sandboxJumpFrames}
+                walkLeftFrames={sandboxAttackFrames}
                 attackDownFrames={isoAttackDownFrames}
                 attackUpFrames={isoAttackUpFrames}
                 attackSideFrames={isoAttackSideFrames}
-                idleFrames={idleExtractedFrames.length ? idleExtractedFrames : isoIdleFrames}
+                idleFrames={sandboxIdleFrames.length ? sandboxIdleFrames : isoIdleFrames}
               />
             ) : (
               <PixiSandbox
-                walkFrames={walkExtractedFrames}
-                jumpFrames={jumpExtractedFrames}
-                attackFrames={attackExtractedFrames}
-                idleFrames={idleExtractedFrames}
+                walkFrames={sandboxWalkFrames}
+                jumpFrames={sandboxJumpFrames}
+                attackFrames={sandboxAttackFrames}
+                idleFrames={sandboxIdleFrames}
                 fps={fps}
                 customBackgroundLayers={backgroundImageEnabled ? customBackgroundLayers : undefined}
                 customBackgroundUrl={backgroundImageEnabled ? uploadedBackgroundUrl : null}
@@ -5447,8 +6376,14 @@ export default function Home() {
         <div className="console-summary">
           {pipelineBusy && <span className="phos-loader" />}
           <b>{pipelineSummary}</b>
+          {characterGenerationProgress?.currentLabel && <em>current: {characterGenerationProgress.currentLabel}</em>}
           {spriteGenerationProgress?.currentLabel && <em>current: {spriteGenerationProgress.currentLabel}</em>}
         </div>
+        {pipelineBusy && (
+          <button className="btn danger" onClick={cancelActiveGeneration}>
+            Cancel queue
+          </button>
+        )}
         {pipelineAdvanceTarget && !pipelineBusy && (
           <button className="btn primary" onClick={() => {
             selectStage(pipelineAdvanceTarget);
@@ -5527,7 +6462,7 @@ export default function Home() {
             <select className="studio-input" value={imageProvider} onChange={(event) => changeProvider(event.target.value as ProviderId)}>
               {PROVIDER_OPTIONS.map((provider) => <option key={provider.id} value={provider.id}>{provider.label}</option>)}
             </select>
-          ), providerKeyStatus[imageProvider]?.configured ? providerKeyStatus[imageProvider].source : "key needed")}
+          ), activeProviderStatusLabel)}
           {field("Model", (
             <select className="studio-input" value={imageModel} onChange={(event) => setImageModel(event.target.value as ImageModel)}>
               {activeModelOptions.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}
@@ -5551,6 +6486,44 @@ export default function Home() {
               {SPRITE_SIZE_OPTIONS.map((option) => <button key={option.id} title={option.detail} className={spriteGenerationSize === option.id ? "on" : ""} onClick={() => setSpriteGenerationSize(option.id)}>{option.label}</button>)}
             </div>
           ), spriteTimingEstimate ? `avg ${formatDuration(spriteTimingEstimate)}` : "pending runs")}
+          {field("Global frames", (
+            <div className="seg frame-global-seg">
+              <button className={Object.values(frameCountOverrides).every((value) => value === "auto") ? "on" : ""} onClick={applyAutoFrameCounts}>Auto</button>
+              {FRAME_COUNT_OPTIONS.map((count) => (
+                <button
+                  key={count}
+                  className={Object.values(frameCountOverrides).every((value) => value === count) ? "on" : ""}
+                  onClick={() => applyGlobalFrameCount(count)}
+                >
+                  {count}
+                </button>
+              ))}
+            </div>
+          ), `${globalFrameCount} default`)}
+          {field("Motion topology", (
+            <select className="studio-input" value={motionTopology} onChange={(event) => setMotionTopology(event.target.value as MotionTopology)}>
+              {MOTION_TOPOLOGY_OPTIONS.map((topology) => <option key={topology} value={topology}>{topology}</option>)}
+            </select>
+          ), "prompt motion")}
+          <div className="frame-override-grid">
+            {(["walk", "idle", "jump", "attack"] as const).map((action) => {
+              const resolved = resolveFrameCount(action);
+              const spec = getSheetSpecForFrameCount(action, resolved);
+              return (
+                <label key={action} className="mini-field">
+                  <span>{action}</span>
+                  <select
+                    className="studio-input"
+                    value={frameCountOverrides[action]}
+                    onChange={(event) => setFrameCountOverrides((prev) => ({ ...prev, [action]: event.target.value === "auto" ? "auto" : Number(event.target.value) as AnimationFrameCount }))}
+                  >
+                    {FRAME_COUNT_OVERRIDE_OPTIONS.map((option) => <option key={option} value={option}>{option === "auto" ? "Auto" : option}</option>)}
+                  </select>
+                  <em>{resolved}f {spec.cols}x{spec.rows}</em>
+                </label>
+              );
+            })}
+          </div>
           <p className="field-note">Generation time estimates appear after this browser has completed matching runs.</p>
           {field("Sprite mode", (
             <div className="seg">
@@ -5674,6 +6647,8 @@ export default function Home() {
             </>
           ) : (
             <>
+              <p className="field-note">Expected {activeSheetData.metadata.frameCount} frames in {activeSheetData.metadata.cols}x{activeSheetData.metadata.rows} row-major layout.</p>
+              {activeFrameCountWarning && <p className="field-note warn">{activeFrameCountWarning}</p>}
               {field("Columns", <input className="studio-input" type="number" min={1} max={12} value={activeSheetData.gridCols} onChange={(event) => activeSheetData.setGridCols(Number(event.target.value))} />)}
               {field("Rows", <input className="studio-input" type="number" min={1} max={12} value={activeSheetData.gridRows} onChange={(event) => activeSheetData.setGridRows(Number(event.target.value))} />)}
               <div className="button-row">
@@ -5768,8 +6743,13 @@ export default function Home() {
         <button className="btn ghost" onClick={() => setThemeOpen((open) => !open)}><Palette size={15} />Theme</button>
         <button className="btn ghost" onClick={() => (settingsOpen ? saveAndCloseSettings() : openSettings())}><Settings size={15} />Settings</button>
         <button className="btn ghost" onClick={() => setExportModalOpen(true)}><Download size={15} />Export</button>
-        <button className="btn primary" onClick={runPipeline} disabled={isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg}>
-          {(isGeneratingCharacter || isGeneratingSpriteSheet || isRemovingBg) && <span className="phos-loader" />}
+        {pipelineBusy && (
+          <button className="btn danger" onClick={cancelActiveGeneration}>
+            Cancel queue
+          </button>
+        )}
+        <button className="btn primary" onClick={runPipeline} disabled={pipelineBusy}>
+          {pipelineBusy && <span className="phos-loader" />}
           <Play size={15} />{pipelineBusy ? "Running pipeline" : nextPipelineAction}
         </button>
       </header>
@@ -5860,7 +6840,16 @@ export default function Home() {
       {renderInspector()}
 
       <footer className="statusbar">
-        <span><i className={`pd ${providerKeyStatus[imageProvider]?.configured ? "ok" : ""} pulse`} /> {providerKeyStatus[imageProvider]?.configured ? "connected" : "key needed"} . {activeProviderOption.label}</span>
+        <button
+          className={`status-provider ${activeProviderConnected ? "connected" : "needs-key"}`}
+          onClick={() => {
+            if (!activeProviderConnected) openProviderKeySettings(imageProvider);
+          }}
+          title={activeProviderConnected ? `${activeProviderOption.label} key tested` : `Open Settings to enter or test ${activeProviderOption.label} key`}
+        >
+          <i className={`pd ${activeProviderConnected ? "ok" : ""} ${activeProviderKeyTest?.state === "pending" ? "pulse" : ""}`} />
+          {activeProviderStatusLabel} . {activeProviderOption.label}
+        </button>
         <span>session <b>{sessionShort}</b></span>
         <span>model <b>{selectedProviderModelLabel}{modelSupportsQuality ? `:${gptImageQuality}` : ""}</b></span>
         <span>cache <b>{cacheInfo?.files.length || 0} files . {cacheSizeLabel}</b></span>
@@ -6082,6 +7071,9 @@ export default function Home() {
                           <input
                             className="studio-input"
                             type="password"
+                            ref={(node) => {
+                              providerKeyInputRefs.current[provider.id] = node;
+                            }}
                             value={providerKeys[provider.id]}
                             onChange={(event) => {
                               setProviderKeys((prev) => ({ ...prev, [provider.id]: event.target.value }));
@@ -6196,6 +7188,25 @@ export default function Home() {
           <img src={stylePreview.src} alt={`${stylePreview.label} enlarged example`} />
           <span>{stylePreview.label}</span>
         </button>
+      )}
+
+      {candidatePreview && (
+        <div className="modal-backdrop" onClick={() => setCandidatePreviewIndex(null)}>
+          <aside className="modal candidate-lightbox" onClick={(event) => event.stopPropagation()}>
+            <div className="settings-title">
+              <div>
+                <b>{candidatePreview.styleLabel}</b>
+                <span>{candidatePreview.width || 1024}x{candidatePreview.height || 1024}</span>
+              </div>
+              <div className="settings-actions">
+                <button className="icon-btn" onClick={() => stepCandidatePreview(-1)} title="Previous candidate"><ArrowLeft size={18} /></button>
+                <button className="icon-btn" onClick={() => stepCandidatePreview(1)} title="Next candidate"><ArrowRight size={18} /></button>
+                <button className="icon-btn" onClick={() => setCandidatePreviewIndex(null)} title="Close preview"><X size={18} /></button>
+              </div>
+            </div>
+            <img src={candidatePreview.imageUrl} alt={`${candidatePreview.styleLabel} enlarged candidate`} />
+          </aside>
+        </div>
       )}
 
       {sheetPreviewModal && (
