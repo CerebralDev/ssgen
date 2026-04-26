@@ -10,6 +10,8 @@ interface ParallaxPlaygroundProps {
   width: number;
   height: number;
   conceptImageUrl?: string | null;
+  showGroundLine: boolean;
+  onShowGroundLineChange: (value: boolean) => void;
   onLayerChange: (layerId: string, patch: Partial<ParallaxLayerSpec>) => void;
 }
 
@@ -28,6 +30,8 @@ export function ParallaxPlayground({
   width,
   height,
   conceptImageUrl,
+  showGroundLine,
+  onShowGroundLineChange,
   onLayerChange,
 }: ParallaxPlaygroundProps) {
   const [playing, setPlaying] = useState(true);
@@ -74,7 +78,7 @@ export function ParallaxPlayground({
             />
           )}
           {sortedLayers.map((layer) => {
-            if (!layer.visible) return null;
+            if (layer.visible === false) return null;
             const fallback = FALLBACK_LAYER_COLORS[layer.kind] || FALLBACK_LAYER_COLORS.midground;
             const x = -((cameraX * layer.parallaxSpeed) % 1000);
             const overlap = Math.max(0, Math.min(30, layer.tileOverlapPercent || 0));
@@ -130,23 +134,36 @@ export function ParallaxPlayground({
               </div>
             );
           })}
-          <div className="parallax-corridor" />
+          {showGroundLine && <div className="parallax-corridor" />}
           <PlaceholderPlayer />
         </div>
       </div>
 
       <div className="parallax-layer-toggles">
-        {sortedLayers.map((layer) => (
-          <label key={layer.id} className="check compact">
+        <div className="parallax-layer-toggle-list">
+          {sortedLayers.map((layer) => (
+            <label key={layer.id} className="check compact">
+              <input
+                type="checkbox"
+                checked={layer.visible !== false}
+                onChange={(event) => onLayerChange(layer.id, { visible: event.target.checked })}
+              />
+              <span className="box" />
+              <span>{layer.name}</span>
+            </label>
+          ))}
+        </div>
+        <div className="parallax-preview-bottom-actions">
+          <label className="check compact" title="Show or hide the gameplay ground guide line under the character">
             <input
               type="checkbox"
-              checked={layer.visible}
-              onChange={(event) => onLayerChange(layer.id, { visible: event.target.checked })}
+              checked={showGroundLine}
+              onChange={(event) => onShowGroundLineChange(event.target.checked)}
             />
             <span className="box" />
-            <span>{layer.name}</span>
+            <span>Ground line</span>
           </label>
-        ))}
+        </div>
       </div>
     </section>
   );

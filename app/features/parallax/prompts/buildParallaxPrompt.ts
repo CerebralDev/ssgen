@@ -3,6 +3,7 @@ import type {
   BuildParallaxPromptInput,
   BuiltParallaxPrompt,
   ParallaxLayerSpec,
+  ParallaxPromptPart,
   ParallaxProjectConfig,
 } from "../types";
 
@@ -90,6 +91,76 @@ function negativePrompt(config: ParallaxProjectConfig, layer?: ParallaxLayerSpec
 
 function selectedLayer(config: ParallaxProjectConfig, layerId?: string) {
   return config.layers.find((layer) => layer.id === layerId) || config.layers[0];
+}
+
+function dynamicTokens(config: ParallaxProjectConfig, layer?: ParallaxLayerSpec, guidance?: string) {
+  return [
+    { text: config.sceneDescription, source: "Scene description" },
+    { text: config.biome, source: "Biome" },
+    { text: config.timeOfDay, source: "Time" },
+    { text: config.weather, source: "Weather" },
+    { text: config.gameGenre, source: "Genre" },
+    { text: PARALLAX_STYLE_LABELS[config.artStyle] || config.artStyle, source: "Art style" },
+    { text: config.customStyleText || "", source: "Custom style" },
+    { text: config.palette, source: "Palette" },
+    { text: config.lighting, source: "Lighting" },
+    { text: config.mood, source: "Mood" },
+    { text: config.aspectRatio, source: "Aspect ratio" },
+    { text: `${config.width}x${config.height}`, source: "Canvas size" },
+    { text: String(config.layerCount), source: "Layer count" },
+    { text: guidance || "", source: "Prompt guidance" },
+    ...(layer
+      ? [
+          { text: layer.name, source: "Selected layer name" },
+          { text: layer.kind, source: "Selected layer kind" },
+          { text: layer.parallaxSpeed.toFixed(2), source: "Selected layer speed" },
+          ...layer.contents.map((text) => ({ text, source: "Selected layer contents" })),
+          ...layer.exclusions.map((text) => ({ text, source: "Selected layer exclusions" })),
+        ]
+      : []),
+  ].filter((token) => token.text.trim().length > 1);
+}
+
+function annotatePrompt(prompt: string, config: ParallaxProjectConfig, layer?: ParallaxLayerSpec, guidance?: string): ParallaxPromptPart[] {
+  const tokens = dynamicTokens(config, layer, guidance)
+    .sort((a, b) => b.text.length - a.text.length)
+    .slice(0, 80);
+  const parts: ParallaxPromptPart[] = [];
+  let cursor = 0;
+
+  while (cursor < prompt.length) {
+    let best: { text: string; source: string; index: number } | null = null;
+    for (const token of tokens) {
+      const index = prompt.indexOf(token.text, cursor);
+      if (index === -1) continue;
+      if (!best || index < best.index || (index === best.index && token.text.length > best.text.length)) {
+        best = { text: token.text, source: token.source, index };
+      }
+    }
+    if (!best) {
+      parts.push({ text: prompt.slice(cursor) });
+      break;
+    }
+    if (best.index > cursor) parts.push({ text: prompt.slice(cursor, best.index) });
+    parts.push({ text: best.text, dynamic: true, source: best.source });
+    cursor = best.index + best.text.length;
+  }
+
+  return parts.length ? parts : [{ text: prompt }];
+}
+
+function builtPrompt(
+  prompt: string,
+  config: ParallaxProjectConfig,
+  layer: ParallaxLayerSpec | undefined,
+  guidance: string | undefined,
+  rest: Omit<BuiltParallaxPrompt, "prompt" | "parts">,
+): BuiltParallaxPrompt {
+  return {
+    prompt,
+    parts: annotatePrompt(prompt, config, layer, guidance),
+    ...rest,
+  };
 }
 
 function conceptPrompt(config: ParallaxProjectConfig) {
@@ -271,55 +342,55 @@ export function buildParallaxPrompt(input: BuildParallaxPromptInput): BuiltParal
   const layer = selectedLayer(config, input.selectedLayerId);
 
   if (mode === "layerPlan") {
-    return {
-      prompt: layerPlanPrompt(config),
+    const prompt = layerPlanPrompt(config);
+    return builtPrompt(prompt, config, undefined, input.variantInstructions, {
       negativePrompt: negativePrompt(config),
       expectedOutput: "layer_plan_text",
       wantsTransparency: false,
       wantsSeamlessHorizontal: config.seamlessHorizontal,
       suggestedOutputFormat: "png",
-    };
+    });
   }
 
   if (mode === "singleLayer") {
-    return {
-      prompt: singleLayerPrompt(config, layer, input.variantInstructions, input.regenerateMode),
+    const prompt = singleLayerPrompt(config, layer, input.variantInstructions, input.regenerateMode);
+    return builtPrompt(prompt, config, layer, input.variantInstructions, {
       negativePrompt: negativePrompt(config, layer),
       expectedOutput: "single_layer_image",
       wantsTransparency: layer.transparent,
       wantsSeamlessHorizontal: layer.seamlessHorizontal,
       suggestedOutputFormat: "png",
-    };
+    });
   }
 
   if (mode === "seamlessFix") {
-    return {
-      prompt: seamlessFixPrompt(config, layer),
+    const prompt = seamlessFixPrompt(config, layer);
+    return builtPrompt(prompt, config, layer, input.variantInstructions, {
       negativePrompt: negativePrompt(config, layer),
       expectedOutput: "seamless_layer_image",
       wantsTransparency: layer.transparent,
       wantsSeamlessHorizontal: true,
       suggestedOutputFormat: "png",
-    };
+    });
   }
 
   if (mode === "variant" || mode === "styleMatch") {
-    return {
-      prompt: variantPrompt(config, input.variantInstructions),
+    const prompt = variantPrompt(config, input.variantInstructions);
+    return builtPrompt(prompt, config, undefined, input.variantInstructions, {
       negativePrompt: negativePrompt(config),
       expectedOutput: "variant_image",
       wantsTransparency: false,
       wantsSeamlessHorizontal: config.seamlessHorizontal,
       suggestedOutputFormat: "png",
-    };
+    });
   }
 
-  return {
-    prompt: conceptPrompt(config),
+  const prompt = conceptPrompt(config);
+  return builtPrompt(prompt, config, undefined, input.variantInstructions, {
     negativePrompt: negativePrompt(config),
     expectedOutput: "concept_image",
     wantsTransparency: false,
     wantsSeamlessHorizontal: config.seamlessHorizontal,
     suggestedOutputFormat: "png",
-  };
+  });
 }

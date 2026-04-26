@@ -78,7 +78,7 @@ export async function POST(request: NextRequest) {
     const image = await generateImage({
       provider,
       model,
-      prompt: built.prompt,
+      prompt: typeof payload.promptOverride === "string" && payload.promptOverride.trim() ? payload.promptOverride.trim() : built.prompt,
       imageUrls: generationReferences(config, mode, referenceImageUrl),
       aspectRatio: aspectRatioForProvider(config),
       generationSize: config.width >= 3500 || config.height >= 1400 ? "large" : "standard",

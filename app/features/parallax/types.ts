@@ -28,7 +28,13 @@ export type ParallaxLayerKind =
   | "animated_accent"
   | "custom";
 
-export type ParallaxLayerStatus = "idle" | "queued" | "generating" | "complete" | "error";
+export type ParallaxLayerStatus = "idle" | "queued" | "generating" | "cleaning" | "processing" | "complete" | "error";
+
+export interface ParallaxPromptPart {
+  text: string;
+  dynamic?: boolean;
+  source?: string;
+}
 
 export interface ParallaxLayerSpec {
   id: string;
@@ -55,7 +61,8 @@ export interface ParallaxLayerSpec {
   imageUrl?: string;
   originalImageUrl?: string;
   cleanedImageUrl?: string;
-  source?: "generated" | "loaded" | "cleaned" | "edited";
+  source?: "generated" | "loaded" | "cleaned" | "edited" | "processed";
+  processingReport?: string;
   localPath?: string;
   width?: number;
   height?: number;
@@ -111,6 +118,7 @@ export interface BuildParallaxPromptInput {
 
 export interface BuiltParallaxPrompt {
   prompt: string;
+  parts: ParallaxPromptPart[];
   negativePrompt?: string;
   expectedOutput:
     | "concept_image"
@@ -181,4 +189,5 @@ export interface ParallaxGenerationRequest {
   referenceImageUrl?: string;
   variantInstructions?: string;
   regenerateMode?: "fresh" | "tweakExisting";
+  promptOverride?: string;
 }

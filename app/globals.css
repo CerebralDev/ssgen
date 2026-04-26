@@ -3384,10 +3384,23 @@ kbd {
   grid-area: prompt;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
+  gap: 10px;
   padding: 14px;
 }
 
-.parallax-prompt-panel pre {
+.parallax-prompt-panel .section-h {
+  align-items: flex-start;
+}
+
+.parallax-prompt-panel .prompt-info {
+  flex: 1;
+  min-width: 220px;
+  padding-top: 2px;
+  text-align: right;
+}
+
+.parallax-prompt-panel pre,
+.prompt-override {
   min-height: 0;
   margin: 0;
   overflow: auto;
@@ -3400,6 +3413,16 @@ kbd {
   font-size: 11px;
   line-height: 1.5;
   white-space: pre-wrap;
+}
+
+.annotated-prompt strong {
+  color: var(--phos);
+  font-weight: 800;
+}
+
+.prompt-override {
+  width: 100%;
+  resize: none;
 }
 
 .parallax-preview-head {
@@ -3536,10 +3559,25 @@ kbd {
 
 .parallax-layer-toggles {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   padding: 10px 14px 14px;
   border-top: 1px solid var(--hair);
+}
+
+.parallax-layer-toggle-list {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.parallax-preview-bottom-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-left: auto;
 }
 
 .check.compact {
@@ -3553,6 +3591,7 @@ kbd {
   gap: 8px;
   min-height: 0;
   overflow: auto;
+  padding-right: 2px;
 }
 
 .parallax-layer-card {
@@ -3566,6 +3605,11 @@ kbd {
   border: 1px solid var(--hair);
   border-radius: var(--radius);
   background: var(--ink-0);
+}
+
+.concept-layer-card {
+  margin-bottom: 8px;
+  background: color-mix(in oklch, var(--phos) 8%, var(--ink-0));
 }
 
 .parallax-layer-card.selected {
@@ -3636,10 +3680,111 @@ kbd {
   accent-color: var(--phos);
 }
 
+.layer-status-dot {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border: 1px solid var(--fg-3);
+  border-radius: 50%;
+  background: transparent;
+}
+
+.layer-status-dot.queued {
+  border-color: var(--amber);
+  background: color-mix(in oklch, var(--amber) 35%, transparent);
+}
+
+.layer-status-dot.generating {
+  border-color: var(--cyan);
+  background: var(--cyan);
+  box-shadow: 0 0 10px color-mix(in oklch, var(--cyan) 55%, transparent);
+  animation: phospulse 1s ease-in-out infinite;
+}
+
+.layer-status-dot.complete {
+  border-color: var(--phos);
+  background: var(--phos);
+}
+
+.layer-status-dot.error {
+  border-color: var(--rose);
+  background: var(--rose);
+}
+
 .parallax-left-layers {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto auto auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: 8px;
+  overflow: hidden;
   min-height: calc(100vh - var(--top-h) - var(--status-h) - 20px);
+}
+
+.parallax-layer-actions {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+}
+
+.parallax-layer-actions .button-row {
+  gap: 6px;
+}
+
+.parallax-layer-actions .btn.mini {
+  min-height: 30px;
+  padding-inline: 8px;
+  white-space: nowrap;
+}
+
+.regen-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+}
+
+.studio-textarea.compact {
+  resize: vertical;
+}
+
+.pipeline-console-head p {
+  margin: 3px 0 0;
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.console-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.status-provider {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: calc(var(--status-h) - 8px);
+  padding: 0 8px;
+  color: var(--fg-2);
+  border: 1px solid var(--hair);
+  border-radius: var(--radius-sm);
+  background: var(--ink-0);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.status-provider.ok {
+  color: var(--fg-1);
+}
+
+.status-provider.needs-key {
+  color: var(--rose);
+  border-color: color-mix(in oklch, var(--rose) 62%, var(--hair));
+}
+
+.provider-key-card.highlight {
+  border-color: var(--rose);
+  box-shadow: 0 0 0 1px color-mix(in oklch, var(--rose) 58%, transparent), 0 0 26px color-mix(in oklch, var(--rose) 18%, transparent);
 }
 
 .theme-popover {

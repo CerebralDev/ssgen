@@ -5,9 +5,9 @@ import type { CSSProperties } from "react";
 import Link from "next/link";
 import {
   Bell,
-  BellOff,
+  Clipboard,
+  Copy,
   Download,
-  Eye,
   FileJson,
   FolderOpen,
   Image as ImageIcon,
@@ -35,6 +35,15 @@ import {
   type ProviderId,
 } from "../../../lib/provider-config";
 import {
+  SS_GEN_STORAGE_KEYS,
+  STUDIO_FONT_OPTIONS,
+  STUDIO_THEME_OPTIONS,
+  isStudioFontId,
+  isStudioThemeId,
+  type StudioFontId,
+  type StudioThemeId,
+} from "../../../lib/studio-preferences";
+import {
   PARALLAX_BIOMES,
   PARALLAX_MOODS,
   PARALLAX_STYLE_LABELS,
@@ -56,6 +65,8 @@ import { TransparencyEditor } from "./TransparencyEditor";
 
 type LogLevel = "info" | "success" | "warn" | "error";
 type RegenerateMode = "fresh" | "tweakExisting";
+type SettingsTab = "filepaths" | "preferences" | "models" | "flow";
+type ActiveTarget = "concept" | "layer";
 
 interface PipelineLogEntry {
   id: string;
@@ -75,6 +86,7 @@ interface CachedFile {
 interface ProviderKeyStatus {
   configured: boolean;
   source?: string;
+  masked?: string | null;
 }
 
 const ART_STYLE_OPTIONS = Object.entries(PARALLAX_STYLE_LABELS) as Array<[ParallaxArtStyle, string]>;
@@ -89,7 +101,7 @@ const LAYER_KIND_OPTIONS: ParallaxLayerKind[] = [
   "animated_accent",
   "custom",
 ];
-const THEME_OPTIONS = ["cyan", "amber", "graphite", "noir", "contrast", "paper-dawn"] as const;
+const STORAGE_KEYS = SS_GEN_STORAGE_KEYS;
 
 function normalizeList(value: string) {
   return value.split(/\n|,/).map((item) => item.trim()).filter(Boolean);
@@ -107,15 +119,6 @@ function downloadText(filename: string, text: string, type = "application/json")
   link.download = filename;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(href), 1000);
-}
-
-function downloadUrl(href: string | undefined, filename: string) {
-  if (!href) return;
-  const link = document.createElement("a");
-  link.href = href;
-  link.download = filename;
-  link.target = "_blank";
-  link.click();
 }
 
 function referenceUrls(config: ParallaxProjectConfig) {
@@ -137,6 +140,7 @@ function normalizeLayers(layers: ParallaxLayerSpec[]) {
     ...layer,
     order: index,
     zIndex: index * 10,
+    visible: layer.visible ?? true,
     yOffset: layer.yOffset ?? 0,
     scale: layer.scale ?? 1,
     tileHorizontal: layer.tileHorizontal ?? layer.seamlessHorizontal ?? true,
@@ -160,8 +164,84 @@ function projectPayload(config: ParallaxProjectConfig, conceptImageUrl: string |
   };
 }
 
+function layerStateLabel(layer: ParallaxLayerSpec) {
+  if (layer.status === "error") return "error";
+  if (layer.status === "queued") return "queued";
+  if (layer.status === "generating") return "generating";
+  if (layer.status === "cleaning") return "cleaning";
+  if (layer.status === "processing") return "processing";
+  if (layer.imageUrl) return layer.source === "processed" ? "processed" : "generated";
+  return "empty";
+}
+
+function statusDotState(layer: ParallaxLayerSpec) {
+  if (layer.status === "error") return "error";
+  if (layer.status === "queued") return "queued";
+  if (layer.status === "generating" || layer.status === "cleaning" || layer.status === "processing") return "generating";
+  if (layer.imageUrl || layer.status === "complete") return "complete";
+  return "empty";
+}
+
+function providerLabel(providerId: ProviderId) {
+  return PROVIDER_OPTIONS.find((option) => option.id === providerId)?.label || providerId;
+}
+
+function loadImageElement(src: string) {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.crossOrigin = "anonymous";
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Unable to load image for canvas processing."));
+    image.src = src;
+  });
+}
+
+function removeMatteAndCheckerboard(imageData: ImageData, transparent: boolean) {
+  if (!transparent) return "opaque layer normalized";
+  const { data, width, height } = imageData;
+  const cornerSamples = [
+    [0, 0],
+    [width - 1, 0],
+    [0, height - 1],
+    [width - 1, height - 1],
+    [Math.floor(width / 2), 0],
+    [Math.floor(width / 2), height - 1],
+  ];
+  const matte = cornerSamples.reduce((acc, [x, y]) => {
+    const index = (y * width + x) * 4;
+    acc.r += data[index];
+    acc.g += data[index + 1];
+    acc.b += data[index + 2];
+    return acc;
+  }, { r: 0, g: 0, b: 0 });
+  matte.r /= cornerSamples.length;
+  matte.g /= cornerSamples.length;
+  matte.b /= cornerSamples.length;
+
+  let removed = 0;
+  for (let index = 0; index < data.length; index += 4) {
+    const r = data[index];
+    const g = data[index + 1];
+    const b = data[index + 2];
+    const a = data[index + 3];
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const matteDistance = Math.abs(r - matte.r) + Math.abs(g - matte.g) + Math.abs(b - matte.b);
+    const looksLikeNeutralChecker = max - min < 18 && ((max > 186 && min > 166) || (max > 102 && max < 178 && min > 90));
+    if (a > 0 && (looksLikeNeutralChecker || matteDistance < 74)) {
+      data[index + 3] = 0;
+      removed += 1;
+    } else if (a > 0 && a < 245) {
+      data[index + 3] = Math.max(0, a - 12);
+    }
+  }
+  const percent = ((removed / (width * height)) * 100).toFixed(1);
+  return `normalized ${width}x${height}; removed about ${percent}% matte/checker pixels`;
+}
+
 export function ParallaxWorkbench() {
   const [config, setConfig] = useState<ParallaxProjectConfig>(() => createDefaultParallaxProject());
+  const [activeTarget, setActiveTarget] = useState<ActiveTarget>("concept");
   const [selectedLayerId, setSelectedLayerId] = useState("midground");
   const [selectedLayerIds, setSelectedLayerIds] = useState<string[]>(["midground"]);
   const [dragLayerId, setDragLayerId] = useState<string | null>(null);
@@ -177,13 +257,23 @@ export function ParallaxWorkbench() {
   const [autoScrollLog, setAutoScrollLog] = useState(true);
   const [consoleDocked, setConsoleDocked] = useState(false);
   const [completionAlertsEnabled, setCompletionAlertsEnabled] = useState(true);
+  const [completionSoundEnabled, setCompletionSoundEnabled] = useState(true);
   const [completionNotice, setCompletionNotice] = useState<string | null>(null);
-  const [themeId, setThemeId] = useState<(typeof THEME_OPTIONS)[number]>("cyan");
+  const [themeId, setThemeId] = useState<StudioThemeId>("cyan");
+  const [fontId, setFontId] = useState<StudioFontId>("inter");
+  const [fontOverrideEnabled, setFontOverrideEnabled] = useState(false);
+  const [fontScale, setFontScale] = useState(1);
+  const [primaryFontColor, setPrimaryFontColor] = useState("oklch(0.97 0.004 265)");
+  const [mutedFontColor, setMutedFontColor] = useState("oklch(0.72 0.02 225)");
   const [themeOpen, setThemeOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("filepaths");
+  const [highlightProvider, setHighlightProvider] = useState<ProviderId | null>(null);
   const [assetBrowserOpen, setAssetBrowserOpen] = useState(false);
   const [cacheFiles, setCacheFiles] = useState<CachedFile[]>([]);
   const [cacheDir, setCacheDir] = useState("");
+  const [cacheDirInput, setCacheDirInput] = useState("");
+  const [defaultSaveLocation, setDefaultSaveLocation] = useState("");
   const [providerKeys, setProviderKeys] = useState<Record<ProviderId, string>>({ fal: "", openai: "" });
   const [providerKeyStatus, setProviderKeyStatus] = useState<Record<ProviderId, ProviderKeyStatus>>({
     fal: { configured: false },
@@ -192,18 +282,27 @@ export function ParallaxWorkbench() {
   const [regenerateMode, setRegenerateMode] = useState<RegenerateMode>("fresh");
   const [regenerateGuidance, setRegenerateGuidance] = useState("");
   const [seamGuidance, setSeamGuidance] = useState("");
+  const [promptEditable, setPromptEditable] = useState(false);
+  const [promptOverride, setPromptOverride] = useState("");
+  const [showGroundLine, setShowGroundLine] = useState(true);
   const [editingTransparencyLayerId, setEditingTransparencyLayerId] = useState<string | null>(null);
   const projectInputRef = useRef<HTMLInputElement | null>(null);
   const layerImageInputRef = useRef<HTMLInputElement | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
 
   const selectedLayer = config.layers.find((layer) => layer.id === selectedLayerId) || config.layers[0];
+  const activeTheme = STUDIO_THEME_OPTIONS.find((theme) => theme.id === themeId) || STUDIO_THEME_OPTIONS[0];
+  const effectiveFontId = fontOverrideEnabled ? fontId : activeTheme.defaultFont;
   const activeModelOptions = MODEL_OPTIONS[provider];
   const modelSupportsQuality = supportsQuality(provider, imageModel);
   const effectiveSelectedLayerIds = selectedLayerIds.length ? selectedLayerIds : [selectedLayer.id];
   const readyCount = config.layers.filter((layer) => layer.imageUrl).length;
   const imageFiles = cacheFiles.filter(isImageFile).sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
   const editedLayer = editingTransparencyLayerId ? config.layers.find((layer) => layer.id === editingTransparencyLayerId) : null;
+  const activeProviderOption = PROVIDER_OPTIONS.find((option) => option.id === provider) || PROVIDER_OPTIONS[0];
+  const selectedProviderModelLabel = activeModelOptions.find((option) => option.id === imageModel)?.label || imageModel;
+  const providerConfigured = Boolean(providerKeyStatus[provider]?.configured);
+  const generationButtonLabel = activeTarget === "concept" ? "Generate Concept" : "Generate selected";
   const builtPrompt = useMemo(() => buildParallaxPrompt({
     mode: promptMode,
     config,
@@ -211,7 +310,6 @@ export function ParallaxWorkbench() {
     variantInstructions: promptMode === "seamlessFix" ? seamGuidance : regenerateGuidance,
     regenerateMode,
   }), [config, promptMode, selectedLayerId, seamGuidance, regenerateGuidance, regenerateMode]);
-
   useEffect(() => {
     if (!autoScrollLog || !logRef.current) return;
     logRef.current.scrollTop = logRef.current.scrollHeight;
@@ -220,7 +318,75 @@ export function ParallaxWorkbench() {
   useEffect(() => {
     refreshProviderKeyStatus();
     refreshCacheInfo();
+    const savedTheme = window.localStorage.getItem(STORAGE_KEYS.theme);
+    if (isStudioThemeId(savedTheme)) setThemeId(savedTheme);
+    const savedFont = window.localStorage.getItem(STORAGE_KEYS.font);
+    if (isStudioFontId(savedFont)) setFontId(savedFont);
+    setFontOverrideEnabled(window.localStorage.getItem(STORAGE_KEYS.fontOverride) === "true");
+    const savedFontScale = Number(window.localStorage.getItem(STORAGE_KEYS.fontScale));
+    if (Number.isFinite(savedFontScale) && savedFontScale >= 0.85 && savedFontScale <= 1.35) setFontScale(savedFontScale);
+    const savedPrimary = window.localStorage.getItem(STORAGE_KEYS.primaryFontColor);
+    if (savedPrimary) setPrimaryFontColor(savedPrimary);
+    const savedMuted = window.localStorage.getItem(STORAGE_KEYS.mutedFontColor);
+    if (savedMuted) setMutedFontColor(savedMuted);
+    const savedProvider = window.localStorage.getItem(STORAGE_KEYS.imageProvider);
+    if (savedProvider === "fal" || savedProvider === "openai") {
+      setProvider(savedProvider);
+      const savedModel = window.localStorage.getItem(STORAGE_KEYS.imageModel);
+      const model = MODEL_OPTIONS[savedProvider].some((option) => option.id === savedModel)
+        ? (savedModel as ImageModel)
+        : defaultModelForProvider(savedProvider);
+      setImageModel(model);
+    }
+    setDefaultSaveLocation(window.localStorage.getItem(STORAGE_KEYS.defaultSaveLocation) || "");
+    setCompletionAlertsEnabled(window.localStorage.getItem(STORAGE_KEYS.completionAlerts) !== "false");
+    setCompletionSoundEnabled(window.localStorage.getItem(STORAGE_KEYS.completionSound) !== "false");
   }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.theme, themeId);
+  }, [themeId]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.font, fontId);
+  }, [fontId]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.fontOverride, String(fontOverrideEnabled));
+  }, [fontOverrideEnabled]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.fontScale, String(fontScale));
+  }, [fontScale]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.primaryFontColor, primaryFontColor);
+  }, [primaryFontColor]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.mutedFontColor, mutedFontColor);
+  }, [mutedFontColor]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.imageProvider, provider);
+    window.localStorage.setItem(STORAGE_KEYS.imageModel, imageModel);
+  }, [provider, imageModel]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.defaultSaveLocation, defaultSaveLocation);
+  }, [defaultSaveLocation]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.completionAlerts, String(completionAlertsEnabled));
+  }, [completionAlertsEnabled]);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEYS.completionSound, String(completionSoundEnabled));
+  }, [completionSoundEnabled]);
+
+  useEffect(() => {
+    if (!promptEditable) setPromptOverride(builtPrompt.prompt);
+  }, [builtPrompt.prompt, promptEditable]);
 
   const addLog = (message: string, level: LogLevel = "info", detail?: string) => {
     setPipelineLogs((prev) => [
@@ -233,6 +399,28 @@ export function ParallaxWorkbench() {
     if (!completionAlertsEnabled) return;
     setCompletionNotice(message);
     window.setTimeout(() => setCompletionNotice(null), 2200);
+  };
+
+  const openSettings = (tab: SettingsTab = "filepaths", providerToHighlight?: ProviderId) => {
+    setSettingsTab(tab);
+    setHighlightProvider(providerToHighlight || null);
+    setSettingsOpen(true);
+  };
+
+  const applyTheme = (nextTheme: StudioThemeId) => {
+    setThemeId(nextTheme);
+    if (nextTheme === "blind-me" || nextTheme === "paper-dawn") {
+      setPrimaryFontColor("#17202a");
+      setMutedFontColor("#5d6672");
+    } else {
+      setPrimaryFontColor("oklch(0.97 0.004 265)");
+      setMutedFontColor("oklch(0.72 0.02 225)");
+    }
+  };
+
+  const runPrimaryGeneration = () => {
+    if (activeTarget === "concept") return generateConcept();
+    return generateLayerBatch(effectiveSelectedLayerIds);
   };
 
   const setConfigField = <K extends keyof ParallaxProjectConfig>(field: K, value: ParallaxProjectConfig[K]) => {
@@ -271,9 +459,15 @@ export function ParallaxWorkbench() {
   };
 
   const selectLayer = (layerId: string, append = false) => {
+    setActiveTarget("layer");
     setSelectedLayerId(layerId);
     setPromptMode("singleLayer");
     if (!append) setSelectedLayerIds([layerId]);
+  };
+
+  const selectConceptLayer = () => {
+    setActiveTarget("concept");
+    setPromptMode("concept");
   };
 
   const reorderLayer = (fromId: string, toId: string) => {
@@ -370,10 +564,40 @@ export function ParallaxWorkbench() {
       const response = await fetch("/api/cache");
       const data = await response.json();
       setCacheDir(data.dir || "");
+      setCacheDirInput(data.dir || "");
       setCacheFiles(data.files || []);
     } catch {
       addLog("Cache browser unavailable", "warn");
     }
+  };
+
+  const setCacheDirectory = async () => {
+    try {
+      const response = await fetch("/api/cache", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set-dir", dir: cacheDirInput }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Failed to set cache directory");
+      setCacheDir(data.dir || cacheDirInput);
+      setCacheFiles(data.files || []);
+      addLog("Cache directory updated", "success", data.dir || cacheDirInput);
+    } catch (error) {
+      addLog(error instanceof Error ? error.message : "Failed to set cache directory", "error");
+    }
+  };
+
+  const copyConsoleLogs = async () => {
+    const text = pipelineLogs.map((entry) => `[${entry.at}] ${entry.level.toUpperCase()} ${entry.message}${entry.detail ? ` - ${entry.detail}` : ""}`).join("\n");
+    await navigator.clipboard?.writeText(text || "Parallax console is empty.");
+    addLog("Console copied", "success");
+  };
+
+  const exportConsoleLogs = () => {
+    const text = pipelineLogs.map((entry) => `[${entry.at}] ${entry.level.toUpperCase()} ${entry.message}${entry.detail ? ` - ${entry.detail}` : ""}`).join("\n");
+    downloadText(`${config.title || "parallax"}-console.log`, text || "Parallax console is empty.", "text/plain");
+    addLog("Console exported", "success");
   };
 
   const cacheImage = async (imageUrl: string, layerId: string, stage: string) => {
@@ -412,7 +636,8 @@ export function ParallaxWorkbench() {
       variantInstructions: options?.guidance,
       regenerateMode: options?.regenerateMode,
     });
-    recordPrompt(layerId, mode, prompt);
+    const actualPrompt = promptEditable && promptOverride.trim() ? { ...prompt, prompt: promptOverride.trim() } : prompt;
+    recordPrompt(layerId, mode, actualPrompt);
     const layer = config.layers.find((item) => item.id === layerId);
     const response = await fetch("/api/generate-parallax", {
       method: "POST",
@@ -426,6 +651,7 @@ export function ParallaxWorkbench() {
         gptImageQuality,
         variantInstructions: options?.guidance,
         regenerateMode: options?.regenerateMode,
+        promptOverride: promptEditable ? promptOverride : undefined,
         referenceImageUrl:
           mode === "seamlessFix" || options?.regenerateMode === "tweakExisting"
             ? layer?.imageUrl
@@ -515,13 +741,19 @@ export function ParallaxWorkbench() {
       return;
     }
     setBusyMode(`cleanup-${layerId}`);
-    updateLayer(layerId, { status: "generating", error: undefined });
-    addLog("POST /api/remove-background", "info", layer.name);
+    updateLayer(layerId, { status: "cleaning", error: undefined });
+    addLog("POST /api/remove-background", "info", `${layer.name} . ${provider}`);
     try {
       const response = await fetch("/api/remove-background", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageUrl: layer.imageUrl }),
+        body: JSON.stringify({
+          imageUrl: layer.imageUrl,
+          provider,
+          imageModel,
+          gptImageQuality,
+          guidance: regenerateGuidance,
+        }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Background cleanup failed");
@@ -552,6 +784,63 @@ export function ParallaxWorkbench() {
     setBusyMode(null);
     setStatus("Cleanup complete");
     showCompletion("Cleanup complete");
+  };
+
+  const autoProcessLayer = async (layerId: string) => {
+    const layer = config.layers.find((item) => item.id === layerId);
+    if (!layer?.imageUrl) {
+      addLog("Auto process skipped", "warn", `${layer?.name || layerId} has no image`);
+      return;
+    }
+    setBusyMode(`process-${layerId}`);
+    updateLayer(layerId, { status: "processing", error: undefined });
+    try {
+      const image = await loadImageElement(layer.imageUrl);
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(16, config.width);
+      canvas.height = Math.max(16, config.height);
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("Canvas processing is unavailable.");
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const sourceRatio = image.naturalWidth / Math.max(1, image.naturalHeight);
+      const targetRatio = canvas.width / Math.max(1, canvas.height);
+      const drawWidth = sourceRatio > targetRatio ? canvas.width : canvas.height * sourceRatio;
+      const drawHeight = sourceRatio > targetRatio ? canvas.width / sourceRatio : canvas.height;
+      const drawX = (canvas.width - drawWidth) / 2;
+      const drawY = canvas.height - drawHeight;
+      ctx.drawImage(image, drawX, drawY, drawWidth, drawHeight);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const report = removeMatteAndCheckerboard(imageData, layer.transparent);
+      ctx.putImageData(imageData, 0, 0);
+      const processedUrl = canvas.toDataURL("image/png");
+      updateLayer(layerId, {
+        originalImageUrl: layer.originalImageUrl || layer.imageUrl,
+        imageUrl: processedUrl,
+        width: canvas.width,
+        height: canvas.height,
+        scale: 1,
+        yOffset: 0,
+        status: "complete",
+        source: "processed",
+        processingReport: report,
+      });
+      addLog("Auto process complete", "success", `${layer.name} . ${report}`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Auto process failed";
+      updateLayer(layerId, { status: "error", error: message });
+      addLog(message, "error", layer.name);
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const autoProcessLayerBatch = async (layerIds: string[]) => {
+    setBusyMode("batch-process");
+    addLog("Auto process batch started", "info", `${layerIds.length} layer${layerIds.length === 1 ? "" : "s"}`);
+    for (const layerId of layerIds) await autoProcessLayer(layerId);
+    setBusyMode(null);
+    setStatus("Auto process complete");
+    showCompletion("Auto process complete");
   };
 
   const runPipeline = async () => {
@@ -689,11 +978,11 @@ export function ParallaxWorkbench() {
     <main
       className={`studio-app parallax-app ${consoleDocked ? "parallax-console-docked" : ""}`}
       data-theme={themeId}
-      data-font="inter"
+      data-font={effectiveFontId}
       style={{
-        "--app-font-scale": 1,
-        "--app-font-color": "oklch(0.97 0.004 265)",
-        "--app-muted-color": "oklch(0.72 0.02 225)",
+        "--app-font-scale": fontScale,
+        "--app-font-color": primaryFontColor,
+        "--app-muted-color": mutedFontColor,
       } as CSSProperties}
     >
       <header className="topbar parallax-topbar">
@@ -716,10 +1005,10 @@ export function ParallaxWorkbench() {
         </div>
         <div className="parallax-top-actions">
           <button className="btn ghost" onClick={() => setThemeOpen((value) => !value)}><Palette size={15} />Theme</button>
-          <button className="btn ghost" onClick={() => setSettingsOpen(true)}><Settings size={15} />Settings</button>
+          <button className="btn ghost" onClick={() => openSettings()}><Settings size={15} />Settings</button>
           <button className="btn ghost" onClick={exportManifest}><Download size={15} />Export</button>
           <button className="btn ghost" onClick={generateConcept} disabled={Boolean(busyMode)}><Sparkles size={15} />Concept</button>
-          <button className="btn ghost" onClick={() => generateLayerBatch(effectiveSelectedLayerIds)} disabled={Boolean(busyMode)}><Wand2 size={15} />Selected</button>
+          <button className="btn ghost" onClick={runPrimaryGeneration} disabled={Boolean(busyMode)}><Wand2 size={15} />{activeTarget === "concept" ? "Generate Concept" : "Selected"}</button>
           <button className="btn ghost" onClick={() => generateLayerBatch(config.layers.map((layer) => layer.id))} disabled={Boolean(busyMode)}><Layers size={15} />All</button>
           <button className="btn primary" onClick={runPipeline} disabled={Boolean(busyMode)}>
             {busyMode ? <Loader2 className="spin" size={15} /> : <Play size={15} />}
@@ -730,8 +1019,8 @@ export function ParallaxWorkbench() {
           <div className="theme-popover">
             <div className="tweaks-head"><b>Theme</b><button onClick={() => setThemeOpen(false)}>x</button></div>
             <div className="theme-grid">
-              {THEME_OPTIONS.map((theme) => (
-                <button key={theme} className={themeId === theme ? "on" : ""} onClick={() => setThemeId(theme)}>{theme}</button>
+              {STUDIO_THEME_OPTIONS.map((theme) => (
+                <button key={theme.id} className={themeId === theme.id ? "on" : ""} onClick={() => applyTheme(theme.id)}>{theme.label}</button>
               ))}
             </div>
           </div>
@@ -741,6 +1030,18 @@ export function ParallaxWorkbench() {
       <aside className="rail parallax-rail">
         <section className="rail-section parallax-left-layers">
           <div className="rail-title"><span>Layers</span><b>{readyCount}/{config.layers.length}</b></div>
+          <button
+            className={`parallax-layer-card concept-layer-card ${activeTarget === "concept" ? "selected" : ""} ${conceptImageUrl ? "complete" : "idle"}`}
+            onClick={selectConceptLayer}
+            title="Select the concept layer. This creates the full-scene guide image used by the stack."
+          >
+            <span className="layer-order">00</span>
+            <span className="layer-main">
+              <b>Concept Layer</b>
+              <em>{conceptImageUrl ? "concept image ready" : "full-scene concept guide"}</em>
+            </span>
+            <span className={`layer-status-dot ${conceptImageUrl ? "complete" : busyMode === "concept" ? "generating" : "empty"}`} title={conceptImageUrl ? "Concept image ready" : "Concept image empty"} />
+          </button>
           <div className="parallax-layer-list">
             {config.layers.slice().sort((a, b) => a.order - b.order).map((layer) => (
               <button
@@ -759,7 +1060,7 @@ export function ParallaxWorkbench() {
                 <span className="layer-order">{String(layer.order + 1).padStart(2, "0")}</span>
                 <span className="layer-main">
                   <b>{layer.name}</b>
-                  <em>{layer.source || "empty"} . speed {layer.parallaxSpeed.toFixed(2)} . y {layer.yOffset || 0}</em>
+                  <em>{layerStateLabel(layer)} . speed {layer.parallaxSpeed.toFixed(2)} . y {layer.yOffset || 0}</em>
                 </span>
                 <span className="layer-state">
                   <input
@@ -772,27 +1073,53 @@ export function ParallaxWorkbench() {
                     onClick={(event) => event.stopPropagation()}
                     title="Select for batch actions"
                   />
-                  {layer.imageUrl ? "img" : layer.status || "idle"}
+                  <i className={`layer-status-dot ${statusDotState(layer)}`} title={layerStateLabel(layer)} />
                 </span>
               </button>
             ))}
           </div>
-          <div className="button-row">
-            <button className="btn ghost mini" onClick={addCustomLayer}><Layers size={14} />Add</button>
-            <button className="btn ghost mini" onClick={() => moveLayer(selectedLayer.id, -1)}>Up</button>
-            <button className="btn ghost mini" onClick={() => moveLayer(selectedLayer.id, 1)}>Down</button>
-            <button className="btn ghost mini" onClick={() => removeLayer(selectedLayer.id)} disabled={config.layers.length <= 1}><Trash2 size={14} />Remove</button>
-          </div>
-          <div className="button-row">
-            <button className="btn primary mini" onClick={() => generateLayerBatch(effectiveSelectedLayerIds)} disabled={Boolean(busyMode)}><Wand2 size={14} />Generate selected</button>
-            <button className="btn ghost mini" onClick={() => cleanupLayerBatch(effectiveSelectedLayerIds)} disabled={Boolean(busyMode)}><Sparkles size={14} />Clean selected</button>
-          </div>
-          <div className="button-row">
-            <button className="btn ghost mini" onClick={() => setAssetBrowserOpen(true)}><FolderOpen size={14} />Browse</button>
-            <button className="btn ghost mini" onClick={() => layerImageInputRef.current?.click()}><Upload size={14} />Load image</button>
-            <button className="btn ghost mini" disabled={!selectedLayer.imageUrl} onClick={() => setEditingTransparencyLayerId(selectedLayer.id)}><ImageIcon size={14} />Erase</button>
+          <div className="parallax-layer-actions">
+            <div className="seg compact regen-toggle" aria-label="Regeneration mode">
+              <button className={regenerateMode === "fresh" ? "on" : ""} onClick={() => setRegenerateMode("fresh")} title="Generate a fresh image without using the existing layer as reference">Fresh</button>
+              <button className={regenerateMode === "tweakExisting" ? "on" : ""} onClick={() => setRegenerateMode("tweakExisting")} title="Use the existing layer image as a reference and apply the guidance below">Tweak existing</button>
+            </div>
+            {regenerateMode === "tweakExisting" && (
+              <textarea
+                className="studio-textarea compact"
+                rows={3}
+                value={regenerateGuidance}
+                onChange={(event) => setRegenerateGuidance(event.target.value)}
+                placeholder="Tweak guidance for regeneration..."
+                title="Prompt guidance used when tweaking an existing layer"
+              />
+            )}
+            <div className="button-row">
+              <button className="btn ghost mini" onClick={addCustomLayer} title="Add a new custom parallax layer" aria-label="Add layer"><Layers size={14} />Add</button>
+              <button className="btn ghost mini" onClick={() => moveLayer(selectedLayer.id, -1)} disabled={activeTarget === "concept"} title="Move the selected layer up in the stack" aria-label="Move selected layer up">Up</button>
+              <button className="btn ghost mini" onClick={() => moveLayer(selectedLayer.id, 1)} disabled={activeTarget === "concept"} title="Move the selected layer down in the stack" aria-label="Move selected layer down">Down</button>
+              <button className="btn ghost mini" onClick={() => removeLayer(selectedLayer.id)} disabled={activeTarget === "concept" || config.layers.length <= 1} title="Remove the selected layer" aria-label="Remove selected layer"><Trash2 size={14} />Remove</button>
+            </div>
+            <div className="button-row">
+              <button className="btn primary mini" onClick={runPrimaryGeneration} disabled={Boolean(busyMode)} title={activeTarget === "concept" ? "Generate the concept image" : "Generate every checked layer"} aria-label={generationButtonLabel}><Wand2 size={14} />{generationButtonLabel}</button>
+              <button className="btn ghost mini" onClick={() => generateLayerBatch(config.layers.map((layer) => layer.id))} disabled={Boolean(busyMode)} title="Generate every layer in the list" aria-label="Generate all layers"><Layers size={14} />All</button>
+              <button className="btn ghost mini" onClick={() => generateLayer(selectedLayer.id, "seamlessFix")} disabled={Boolean(busyMode) || activeTarget === "concept" || !selectedLayer.imageUrl} title="Regenerate the selected layer edges for a better horizontal seam" aria-label="Fix selected layer seam"><RotateCcw size={14} />Fix Seam</button>
+            </div>
+            <div className="button-row">
+              <button className="btn ghost mini" onClick={() => cleanupLayerBatch(effectiveSelectedLayerIds)} disabled={Boolean(busyMode) || activeTarget === "concept"} title={`Clean backgrounds from checked layers using ${providerLabel(provider)}`} aria-label="Clean selected layers"><Sparkles size={14} />Clean selected</button>
+              <button className="btn ghost mini" onClick={() => cleanupLayerBatch(config.layers.map((layer) => layer.id))} disabled={Boolean(busyMode)} title={`Clean backgrounds from all layers using ${providerLabel(provider)}`} aria-label="Clean all layers">Clean all</button>
+            </div>
+            <div className="button-row">
+              <button className="btn ghost mini" onClick={() => autoProcessLayerBatch(effectiveSelectedLayerIds)} disabled={Boolean(busyMode) || activeTarget === "concept"} title="Normalize selected layers and remove obvious fake transparency locally" aria-label="Auto process selected layers">Auto Process selected</button>
+              <button className="btn ghost mini" onClick={() => autoProcessLayerBatch(config.layers.map((layer) => layer.id))} disabled={Boolean(busyMode)} title="Normalize all generated or loaded layers locally" aria-label="Auto process all layers">Auto Process all</button>
+            </div>
+            <div className="button-row">
+              <button className="btn ghost mini" onClick={() => setAssetBrowserOpen(true)} title="Browse cached generated images and load one into the selected layer" aria-label="Browse generated backgrounds"><FolderOpen size={14} />Browse</button>
+              <button className="btn ghost mini" onClick={() => layerImageInputRef.current?.click()} disabled={activeTarget === "concept"} title="Load an image file into the selected layer" aria-label="Load image into selected layer"><Upload size={14} />Load image</button>
+              <button className="btn ghost mini" disabled={activeTarget === "concept" || !selectedLayer.imageUrl} onClick={() => setEditingTransparencyLayerId(selectedLayer.id)} title="Open the manual transparency eraser for the selected layer" aria-label="Erase spots from selected layer"><ImageIcon size={14} />Erase</button>
+            </div>
           </div>
           <input ref={layerImageInputRef} type="file" accept="image/*" hidden onChange={(event) => uploadLayerImage(event.target.files?.[0])} />
+          <input ref={projectInputRef} type="file" accept="application/json,.json" hidden onChange={(event) => importProject(event.target.files?.[0])} />
         </section>
       </aside>
 
@@ -818,15 +1145,30 @@ export function ParallaxWorkbench() {
               width={config.width}
               height={config.height}
               conceptImageUrl={conceptImageUrl}
+              showGroundLine={showGroundLine}
+              onShowGroundLineChange={setShowGroundLine}
               onLayerChange={updateLayer}
             />
             <section className="parallax-prompt-panel">
               <div className="section-h">
-                <span className="crumb">Prompt</span>
-                <h2>{builtPrompt.expectedOutput}</h2>
-                <span className="sub">{builtPrompt.suggestedOutputFormat}</span>
+                <div>
+                  <span className="crumb">Prompt</span>
+                  <h2>{builtPrompt.expectedOutput}</h2>
+                </div>
+                <span className="sub prompt-info">{builtPrompt.suggestedOutputFormat} . Dynamic prompt from scene, style, technical, and layer controls. Toggle edit to override.</span>
+                <button className={`btn ghost mini ${promptEditable ? "on" : ""}`} onClick={() => setPromptEditable((value) => !value)} title="Enable manual prompt editing"><Clipboard size={14} />{promptEditable ? "Editing" : "Edit"}</button>
               </div>
-              <pre>{builtPrompt.prompt}</pre>
+              {promptEditable ? (
+                <textarea className="studio-textarea prompt-override" value={promptOverride} onChange={(event) => setPromptOverride(event.target.value)} />
+              ) : (
+                <pre className="annotated-prompt">
+                  {builtPrompt.parts.map((part, index) => part.dynamic ? (
+                    <strong key={`${part.text}-${index}`} title={`Injected by ${part.source || "interface selection"}`}>{part.text}</strong>
+                  ) : (
+                    <span key={`${part.text}-${index}`}>{part.text}</span>
+                  ))}
+                </pre>
+              )}
             </section>
             {!consoleDocked && (
               <section className={`pipeline-console parallax-console ${busyMode ? "busy" : "idle"}`}>
@@ -834,9 +1176,13 @@ export function ParallaxWorkbench() {
                   <div>
                     <span className="crumb">Parallax console</span>
                     <h3>{status}</h3>
+                    <p>{readyCount}/{config.layers.length} ready . {providerLabel(provider)} . {selectedProviderModelLabel}</p>
                   </div>
                   <div className="console-actions">
                     <button className={`btn ghost mini ${autoScrollLog ? "on" : ""}`} onClick={() => setAutoScrollLog((value) => !value)}>Auto-scroll {autoScrollLog ? "on" : "off"}</button>
+                    <button className="icon-btn mini" onClick={copyConsoleLogs} title="Copy console logs"><Copy size={14} /></button>
+                    <button className="icon-btn mini" onClick={exportConsoleLogs} title="Export console logs"><Download size={14} /></button>
+                    <button className="icon-btn mini" onClick={() => setPipelineLogs([])} title="Clear console"><Trash2 size={14} /></button>
                     <button className="icon-btn mini" onClick={() => setConsoleDocked(true)} title="Dock console"><Minimize2 size={14} /></button>
                   </div>
                 </div>
@@ -883,22 +1229,11 @@ export function ParallaxWorkbench() {
               </div>
             )}
             <label className="field">
-              <span className="field-label">Regenerate</span>
-              <div className="seg">
-                <button className={regenerateMode === "fresh" ? "on" : ""} onClick={() => setRegenerateMode("fresh")}>Fresh</button>
-                <button className={regenerateMode === "tweakExisting" ? "on" : ""} onClick={() => setRegenerateMode("tweakExisting")}>Tweak existing</button>
-              </div>
-            </label>
-            <label className="field">
-              <span className="field-label">Regen guidance</span>
-              <textarea className="studio-textarea compact" rows={3} value={regenerateGuidance} onChange={(event) => setRegenerateGuidance(event.target.value)} placeholder="Optional. Make this layer darker, remove the center landmark, add more moss..." />
-            </label>
-            <label className="field">
               <span className="field-label">Seam guidance</span>
               <textarea className="studio-textarea compact" rows={3} value={seamGuidance} onChange={(event) => setSeamGuidance(event.target.value)} placeholder="Optional. Preserve trees, only smooth the left/right join." />
             </label>
             <div className="button-row">
-              <button className="btn primary" onClick={() => generateLayerBatch(effectiveSelectedLayerIds)} disabled={Boolean(busyMode)}><Wand2 size={14} />Selected</button>
+              <button className="btn primary" onClick={runPrimaryGeneration} disabled={Boolean(busyMode)}><Wand2 size={14} />{generationButtonLabel}</button>
               <button className="btn ghost" onClick={() => generateLayer(selectedLayer.id, "seamlessFix")} disabled={Boolean(busyMode) || !selectedLayer.imageUrl}><RotateCcw size={14} />Fix seam</button>
             </div>
           </div>
@@ -992,50 +1327,134 @@ export function ParallaxWorkbench() {
       )}
 
       <footer className="statusbar">
+        <button
+          className={`status-provider ${providerConfigured ? "ok" : "needs-key"}`}
+          onClick={() => !providerConfigured && openSettings("models", provider)}
+          title={providerConfigured ? `${activeProviderOption.label} connected` : `Open settings to configure ${activeProviderOption.label} API key`}
+        >
+          <i className={`pd ${providerConfigured ? "ok" : ""} pulse`} />
+          {providerConfigured ? `${activeProviderOption.label} connected` : `${activeProviderOption.label} key needed`}
+        </button>
         <span>{status}</span>
         <span>{busyMode ? "working" : "idle"}</span>
-        <span>{provider} / {imageModel}</span>
+        <span>model <b>{selectedProviderModelLabel}{modelSupportsQuality ? `:${gptImageQuality}` : ""}</b></span>
       </footer>
 
       {settingsOpen && (
         <div className="modal-backdrop">
-          <section className="modal parallax-settings-modal">
-            <div className="modal-head">
-              <div><span className="crumb">Settings</span><h2>Parallax Backgrounds</h2></div>
-              <button className="icon-btn" onClick={() => setSettingsOpen(false)}><X size={16} /></button>
+          <section className="modal settings-modal parallax-settings-modal">
+            <div className="settings-title">
+              <div>
+                <b>Settings</b>
+                <span>Shared ssgen preferences for Sprite Sheets and Parallax Backgrounds</span>
+              </div>
+              <button className="icon-btn" onClick={() => setSettingsOpen(false)} title="Close settings"><X size={18} /></button>
             </div>
-            <div className="settings-grid">
-              {PROVIDER_OPTIONS.map((option) => (
-                <section key={option.id} className="settings-card">
-                  <div className="rail-title"><span>{option.label}</span><b>{providerKeyStatus[option.id]?.configured ? providerKeyStatus[option.id].source || "set" : "missing"}</b></div>
-                  <input className="studio-input" type="password" value={providerKeys[option.id]} onChange={(event) => setProviderKeys((prev) => ({ ...prev, [option.id]: event.target.value }))} placeholder="Runtime API key" />
-                  <div className="button-row">
-                    <button className="btn" onClick={() => saveProviderKey(option.id)}>Set</button>
-                    <button className="btn ghost" onClick={() => saveProviderKey(option.id, "clear")}>Clear</button>
+            <div className="settings-tabs">
+              {(["filepaths", "preferences", "models", "flow"] as SettingsTab[]).map((tab) => (
+                <button key={tab} className={settingsTab === tab ? "on" : ""} onClick={() => setSettingsTab(tab)}>{tab}</button>
+              ))}
+            </div>
+
+            {settingsTab === "filepaths" && (
+              <section className="settings-section">
+                <h3><FolderOpen size={16} /> File paths</h3>
+                <div className="settings-grid two">
+                  <label className="field">
+                    <span className="field-label">Generated cache</span>
+                    <input className="studio-input" value={cacheDirInput} onChange={(event) => setCacheDirInput(event.target.value)} placeholder={cacheDir || "generated-cache"} />
+                  </label>
+                  <label className="field">
+                    <span className="field-label">Default save location</span>
+                    <input className="studio-input" value={defaultSaveLocation} onChange={(event) => setDefaultSaveLocation(event.target.value)} placeholder="Optional export folder note" />
+                  </label>
+                </div>
+                <div className="button-row">
+                  <button className="btn" onClick={setCacheDirectory}><Save size={14} />Set cache directory</button>
+                  <button className="btn ghost" onClick={refreshCacheInfo}><FolderOpen size={14} />Refresh cache</button>
+                </div>
+              </section>
+            )}
+
+            {settingsTab === "preferences" && (
+              <>
+                <section className="settings-section compact">
+                  <h3><Palette size={16} /> Appearance</h3>
+                  <div className="settings-grid two">
+                    <label className="field">
+                      <span className="field-label">Theme</span>
+                      <select className="studio-input" value={themeId} onChange={(event) => applyTheme(event.target.value as StudioThemeId)}>
+                        {STUDIO_THEME_OPTIONS.map((theme) => <option key={theme.id} value={theme.id}>{theme.label}</option>)}
+                      </select>
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Font</span>
+                      <select className="studio-input" value={fontId} onChange={(event) => setFontId(event.target.value as StudioFontId)} disabled={!fontOverrideEnabled}>
+                        {STUDIO_FONT_OPTIONS.map((font) => <option key={font.id} value={font.id}>{font.label}</option>)}
+                      </select>
+                    </label>
+                    <label className="check">
+                      <input type="checkbox" checked={fontOverrideEnabled} onChange={(event) => setFontOverrideEnabled(event.target.checked)} />
+                      <span className="box" /><span>Override theme font</span>
+                    </label>
+                    <label className="field">
+                      <span className="field-label">Font size <b>{fontScale.toFixed(2)}x</b></span>
+                      <input className="slider" type="range" min={0.85} max={1.35} step={0.01} value={fontScale} onChange={(event) => setFontScale(Number(event.target.value))} />
+                    </label>
+                    <label className="field"><span className="field-label">Primary text color</span><input className="studio-input color-input" type="color" value={primaryFontColor.startsWith("#") ? primaryFontColor : "#f3f6ef"} onChange={(event) => setPrimaryFontColor(event.target.value)} /></label>
+                    <label className="field"><span className="field-label">Muted text color</span><input className="studio-input color-input" type="color" value={mutedFontColor.startsWith("#") ? mutedFontColor : "#9aa3a0"} onChange={(event) => setMutedFontColor(event.target.value)} /></label>
                   </div>
                 </section>
-              ))}
-              <section className="settings-card">
-                <div className="rail-title"><span>Project</span><b>json</b></div>
+                <section className="settings-section compact">
+                  <h3><Bell size={16} /> App alerts</h3>
+                  <div className="settings-grid two">
+                    <label className="check"><input type="checkbox" checked={completionAlertsEnabled} onChange={(event) => setCompletionAlertsEnabled(event.target.checked)} /><span className="box" /><span>Completion alerts</span></label>
+                    <label className="check"><input type="checkbox" checked={completionSoundEnabled} onChange={(event) => setCompletionSoundEnabled(event.target.checked)} /><span className="box" /><span>Completion sound</span></label>
+                  </div>
+                </section>
+              </>
+            )}
+
+            {settingsTab === "models" && (
+              <section className="settings-section">
+                <h3><Settings size={16} /> Providers</h3>
+                <div className="settings-grid two">
+                  {PROVIDER_OPTIONS.map((option) => {
+                    const keyStatus = providerKeyStatus[option.id];
+                    return (
+                      <div key={option.id} className={`provider-key-card ${highlightProvider === option.id ? "highlight" : ""}`}>
+                        <div className="provider-key-head">
+                          <b>{option.label}</b>
+                          <span className={keyStatus?.configured ? "ok" : ""}>{keyStatus?.configured ? `${keyStatus.source || "set"} . ${keyStatus.masked || ""}` : "not configured"}</span>
+                        </div>
+                        <input className="studio-input" type="password" value={providerKeys[option.id]} onChange={(event) => setProviderKeys((prev) => ({ ...prev, [option.id]: event.target.value }))} placeholder={`Paste ${option.label} API key for this server session`} />
+                        <div className="button-row">
+                          <button className="btn" onClick={() => saveProviderKey(option.id)}>Set key</button>
+                          <button className="btn ghost" onClick={() => saveProviderKey(option.id, "clear")}>Clear runtime</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {settingsTab === "flow" && (
+              <section className="settings-section flow-settings">
+                <h3><Sparkles size={16} /> Parallax flow</h3>
+                <div className="flow-lane">
+                  {["Concept", "Layer stack", "Cleanup", "Auto process", "Preview", "Export"].map((label, index) => (
+                    <span key={label} title={index === 0 ? "Full-scene concept image" : index === 1 ? "Selected or all layer generation" : index === 2 ? "Provider-aware background cleanup" : index === 3 ? "Local canvas normalization and fake transparency cleanup" : index === 4 ? "Live parallax test stage" : "Manifest and project JSON"}>
+                      {label}
+                    </span>
+                  ))}
+                </div>
                 <div className="button-row">
                   <button className="btn" onClick={exportProject}><Save size={14} />Export Project</button>
                   <button className="btn ghost" onClick={() => projectInputRef.current?.click()}><Upload size={14} />Import Project</button>
                 </div>
-                <input ref={projectInputRef} hidden type="file" accept="application/json,.json" onChange={(event) => importProject(event.target.files?.[0])} />
               </section>
-              <section className="settings-card">
-                <div className="rail-title"><span>Cache</span><b>{imageFiles.length}</b></div>
-                <p className="field-note">{cacheDir || "Default generated-cache"}</p>
-                <button className="btn ghost" onClick={refreshCacheInfo}><FolderOpen size={14} />Refresh cache</button>
-              </section>
-              <section className="settings-card">
-                <div className="rail-title"><span>Alerts</span><b>{completionAlertsEnabled ? "on" : "off"}</b></div>
-                <button className={`btn ghost ${completionAlertsEnabled ? "on" : ""}`} onClick={() => setCompletionAlertsEnabled((value) => !value)}>
-                  {completionAlertsEnabled ? <Bell size={14} /> : <BellOff size={14} />}
-                  Completion alerts
-                </button>
-              </section>
-            </div>
+            )}
           </section>
         </div>
       )}
