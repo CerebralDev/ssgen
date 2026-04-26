@@ -5743,6 +5743,7 @@ export default function Home() {
           <input ref={sessionFileInputRef} type="file" accept="application/json,.json" hidden onChange={(event) => importSessionJson(event.target.files?.[0])} />
         </div>
         <div className="mode-switch">
+          <a href="/parallax"><span className="dot" />Parallax Backgrounds</a>
           <button className={gameMode === "side-scroller" ? "on" : ""} onClick={() => setGameMode("side-scroller")}><span className="dot" />Side-scroller</button>
           <button className={gameMode === "isometric" ? "on" : ""} onClick={() => setGameMode("isometric")}><span className="dot" />Isometric . RPG</button>
         </div>
