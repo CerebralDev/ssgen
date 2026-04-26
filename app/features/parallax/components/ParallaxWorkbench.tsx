@@ -5,12 +5,16 @@ import type { CSSProperties } from "react";
 import Link from "next/link";
 import {
   Bell,
+  Circle,
+  CircleCheck,
+  CircleX,
   Clipboard,
   Copy,
   Download,
   FileJson,
   FolderOpen,
   Image as ImageIcon,
+  KeyRound,
   Layers,
   Loader2,
   Minimize2,
@@ -25,6 +29,7 @@ import {
   Wand2,
   X,
 } from "lucide-react";
+import { SharedStudioStatus, publishStudioActivity } from "../../../components/SharedStudioStatus";
 import {
   MODEL_OPTIONS,
   PROVIDER_OPTIONS,
@@ -65,8 +70,14 @@ import { TransparencyEditor } from "./TransparencyEditor";
 
 type LogLevel = "info" | "success" | "warn" | "error";
 type RegenerateMode = "fresh" | "tweakExisting";
-type SettingsTab = "filepaths" | "preferences" | "models" | "flow";
+type SettingsTab = "filepaths" | "preferences" | "models";
 type ActiveTarget = "concept" | "layer";
+type ProviderKeyTestState = "untested" | "pending" | "passed" | "failed";
+
+interface ProviderKeyTestResult {
+  state: ProviderKeyTestState;
+  message: string;
+}
 
 interface PipelineLogEntry {
   id: string;
@@ -279,6 +290,11 @@ export function ParallaxWorkbench() {
     fal: { configured: false },
     openai: { configured: false },
   });
+  const [providerKeyTests, setProviderKeyTests] = useState<Record<ProviderId, ProviderKeyTestResult>>({
+    fal: { state: "untested", message: "untested" },
+    openai: { state: "untested", message: "untested" },
+  });
+  const [providerKeyMessage, setProviderKeyMessage] = useState("");
   const [regenerateMode, setRegenerateMode] = useState<RegenerateMode>("fresh");
   const [regenerateGuidance, setRegenerateGuidance] = useState("");
   const [seamGuidance, setSeamGuidance] = useState("");
@@ -398,8 +414,29 @@ export function ParallaxWorkbench() {
   const showCompletion = (message: string) => {
     if (!completionAlertsEnabled) return;
     setCompletionNotice(message);
+    publishStudioActivity({
+      id: `parallax-complete-${Date.now()}`,
+      area: "parallax",
+      title: message,
+      detail: `${readyCount}/${config.layers.length} layers ready`,
+      state: "complete",
+      href: "/parallax",
+      pulse: true,
+    });
     window.setTimeout(() => setCompletionNotice(null), 2200);
   };
+
+  useEffect(() => {
+    publishStudioActivity({
+      id: "parallax-active-run",
+      area: "parallax",
+      title: busyMode ? status : "Parallax workbench idle",
+      detail: `${readyCount}/${config.layers.length} layers ready`,
+      state: busyMode ? "running" : readyCount ? "info" : "complete",
+      href: "/parallax",
+      pulse: false,
+    });
+  }, [busyMode, status, readyCount, config.layers.length]);
 
   const openSettings = (tab: SettingsTab = "filepaths", providerToHighlight?: ProviderId) => {
     setSettingsTab(tab);
@@ -537,13 +574,47 @@ export function ParallaxWorkbench() {
     try {
       const response = await fetch("/api/provider-keys");
       const data = await response.json();
-      if (data.providers) setProviderKeyStatus(data.providers);
+      if (data.providers) {
+        setProviderKeyStatus(data.providers);
+        setProviderKeyTests((prev) => {
+          const next = { ...prev };
+          PROVIDER_OPTIONS.forEach((providerOption) => {
+            if (!data.providers[providerOption.id]?.configured) {
+              next[providerOption.id] = { state: "untested", message: "key needed" };
+            }
+          });
+          return next;
+        });
+      }
     } catch {
       addLog("Provider key status unavailable", "warn");
     }
   };
 
+  const testProviderKey = async (providerId: ProviderId, keyOverride?: string) => {
+    setProviderKeyTests((prev) => ({ ...prev, [providerId]: { state: "pending", message: "pending" } }));
+    setProviderKeyMessage("");
+    try {
+      const response = await fetch("/api/provider-keys/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: providerId, key: keyOverride || providerKeys[providerId] || undefined }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || data.error || "test failed");
+      setProviderKeyTests((prev) => ({ ...prev, [providerId]: { state: "passed", message: data.message || "test passed" } }));
+      return true;
+    } catch (error) {
+      setProviderKeyTests((prev) => ({
+        ...prev,
+        [providerId]: { state: "failed", message: error instanceof Error ? error.message : "test failed" },
+      }));
+      return false;
+    }
+  };
+
   const saveProviderKey = async (providerId: ProviderId, action?: "clear") => {
+    setProviderKeyMessage("");
     const response = await fetch("/api/provider-keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -555,7 +626,14 @@ export function ParallaxWorkbench() {
       return;
     }
     if (data.providers) setProviderKeyStatus(data.providers);
-    if (action === "clear") setProviderKeys((prev) => ({ ...prev, [providerId]: "" }));
+    if (action === "clear") {
+      setProviderKeys((prev) => ({ ...prev, [providerId]: "" }));
+      setProviderKeyTests((prev) => ({ ...prev, [providerId]: { state: "untested", message: "key needed" } }));
+      setProviderKeyMessage(`${providerLabel(providerId)} runtime key cleared.`);
+    } else {
+      const passed = await testProviderKey(providerId, providerKeys[providerId]);
+      setProviderKeyMessage(passed ? `${providerLabel(providerId)} key configured and tested.` : `${providerLabel(providerId)} key saved, but the test failed.`);
+    }
     addLog(action === "clear" ? "Provider key cleared" : "Provider key set", "success", providerId);
   };
 
@@ -1005,7 +1083,6 @@ export function ParallaxWorkbench() {
         </div>
         <div className="parallax-top-actions">
           <button className="btn ghost" onClick={() => setThemeOpen((value) => !value)}><Palette size={15} />Theme</button>
-          <button className="btn ghost" onClick={() => openSettings()}><Settings size={15} />Settings</button>
           <button className="btn ghost" onClick={exportManifest}><Download size={15} />Export</button>
           <button className="btn ghost" onClick={generateConcept} disabled={Boolean(busyMode)}><Sparkles size={15} />Concept</button>
           <button className="btn ghost" onClick={runPrimaryGeneration} disabled={Boolean(busyMode)}><Wand2 size={15} />{activeTarget === "concept" ? "Generate Concept" : "Selected"}</button>
@@ -1013,6 +1090,9 @@ export function ParallaxWorkbench() {
           <button className="btn primary" onClick={runPipeline} disabled={Boolean(busyMode)}>
             {busyMode ? <Loader2 className="spin" size={15} /> : <Play size={15} />}
             Run
+          </button>
+          <button className="icon-btn topbar-settings-cog" onClick={() => openSettings()} title="Settings">
+            <Settings size={17} />
           </button>
         </div>
         {themeOpen && (
@@ -1121,6 +1201,7 @@ export function ParallaxWorkbench() {
           <input ref={layerImageInputRef} type="file" accept="image/*" hidden onChange={(event) => uploadLayerImage(event.target.files?.[0])} />
           <input ref={projectInputRef} type="file" accept="application/json,.json" hidden onChange={(event) => importProject(event.target.files?.[0])} />
         </section>
+        <SharedStudioStatus currentArea="parallax" />
       </aside>
 
       <section className="canvas parallax-canvas">
@@ -1351,7 +1432,7 @@ export function ParallaxWorkbench() {
               <button className="icon-btn" onClick={() => setSettingsOpen(false)} title="Close settings"><X size={18} /></button>
             </div>
             <div className="settings-tabs">
-              {(["filepaths", "preferences", "models", "flow"] as SettingsTab[]).map((tab) => (
+              {(["filepaths", "preferences", "models"] as SettingsTab[]).map((tab) => (
                 <button key={tab} className={settingsTab === tab ? "on" : ""} onClick={() => setSettingsTab(tab)}>{tab}</button>
               ))}
             </div>
@@ -1417,42 +1498,44 @@ export function ParallaxWorkbench() {
 
             {settingsTab === "models" && (
               <section className="settings-section">
-                <h3><Settings size={16} /> Providers</h3>
+                <h3><KeyRound size={16} /> Providers</h3>
                 <div className="settings-grid two">
                   {PROVIDER_OPTIONS.map((option) => {
                     const keyStatus = providerKeyStatus[option.id];
+                    const test = providerKeyTests[option.id];
                     return (
                       <div key={option.id} className={`provider-key-card ${highlightProvider === option.id ? "highlight" : ""}`}>
                         <div className="provider-key-head">
                           <b>{option.label}</b>
                           <span className={keyStatus?.configured ? "ok" : ""}>{keyStatus?.configured ? `${keyStatus.source || "set"} . ${keyStatus.masked || ""}` : "not configured"}</span>
                         </div>
-                        <input className="studio-input" type="password" value={providerKeys[option.id]} onChange={(event) => setProviderKeys((prev) => ({ ...prev, [option.id]: event.target.value }))} placeholder={`Paste ${option.label} API key for this server session`} />
+                        <input
+                          className="studio-input"
+                          type="password"
+                          value={providerKeys[option.id]}
+                          onChange={(event) => {
+                            setProviderKeys((prev) => ({ ...prev, [option.id]: event.target.value }));
+                            setProviderKeyTests((prev) => ({ ...prev, [option.id]: { state: "untested", message: "untested" } }));
+                          }}
+                          placeholder={`Paste ${option.label} API key for this server session`}
+                        />
                         <div className="button-row">
-                          <button className="btn" onClick={() => saveProviderKey(option.id)}>Set key</button>
-                          <button className="btn ghost" onClick={() => saveProviderKey(option.id, "clear")}>Clear runtime</button>
+                          <button className="btn" onClick={() => saveProviderKey(option.id)}><KeyRound size={14} />Set key</button>
+                          <button className="btn ghost" onClick={() => saveProviderKey(option.id, "clear")}><Trash2 size={14} />Clear runtime</button>
+                        </div>
+                        <div className="provider-test-row">
+                          <button className="btn ghost test-key" onClick={() => testProviderKey(option.id)} disabled={test.state === "pending"}>test key</button>
+                          <span className={`provider-test-icon ${test.state}`}>
+                            {test.state === "passed" ? <CircleCheck size={16} /> : test.state === "failed" ? <CircleX size={16} /> : <Circle size={16} />}
+                          </span>
+                          <em>{test.message}</em>
                         </div>
                       </div>
                     );
                   })}
                 </div>
-              </section>
-            )}
-
-            {settingsTab === "flow" && (
-              <section className="settings-section flow-settings">
-                <h3><Sparkles size={16} /> Parallax flow</h3>
-                <div className="flow-lane">
-                  {["Concept", "Layer stack", "Cleanup", "Auto process", "Preview", "Export"].map((label, index) => (
-                    <span key={label} title={index === 0 ? "Full-scene concept image" : index === 1 ? "Selected or all layer generation" : index === 2 ? "Provider-aware background cleanup" : index === 3 ? "Local canvas normalization and fake transparency cleanup" : index === 4 ? "Live parallax test stage" : "Manifest and project JSON"}>
-                      {label}
-                    </span>
-                  ))}
-                </div>
-                <div className="button-row">
-                  <button className="btn" onClick={exportProject}><Save size={14} />Export Project</button>
-                  <button className="btn ghost" onClick={() => projectInputRef.current?.click()}><Upload size={14} />Import Project</button>
-                </div>
+                {providerKeyMessage && <p className="field-note">{providerKeyMessage}</p>}
+                <p className="field-note">Runtime API keys are stored only in the running Next server process and apply to both Sprite Sheets and Parallax Backgrounds.</p>
               </section>
             )}
           </section>

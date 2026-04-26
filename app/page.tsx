@@ -47,6 +47,7 @@ import {
   type ProviderId,
 } from "./lib/provider-config";
 import { SS_GEN_STORAGE_KEYS } from "./lib/studio-preferences";
+import { SharedStudioStatus, publishStudioActivity } from "./components/SharedStudioStatus";
 import {
   DEFAULT_FRAME_COUNTS,
   DEFAULT_PLAYBACK_FPS,
@@ -121,7 +122,7 @@ type PipelineStatus = "idle" | "running" | "complete" | "error";
 type SpriteGenerationRunKind = "initial" | "regen" | "resume";
 type SandboxViewportPreset = "fit" | "square" | "landscape" | "wide" | "portrait-768" | "landscape-1024" | "custom";
 type SandboxBackgroundMode = "default" | "custom";
-type SettingsTab = "filepaths" | "preferences" | "models" | "flow";
+type SettingsTab = "filepaths" | "preferences" | "models";
 type FrameCountOverride = "auto" | AnimationFrameCount;
 type SpriteReviewStatus = "pending" | "approved" | "needs-regen" | "rejected";
 
@@ -1000,6 +1001,7 @@ export default function Home() {
   const [selectedIsoSpriteId, setSelectedIsoSpriteId] = useState<string | null>(null);
   const [sheetPreviewModal, setSheetPreviewModal] = useState<{ label: string; src: string } | null>(null);
   const [candidatePreviewIndex, setCandidatePreviewIndex] = useState<number | null>(null);
+  const [candidateLens, setCandidateLens] = useState<{ x: number; y: number } | null>(null);
   const [defaultSaveLocation, setDefaultSaveLocation] = useState("");
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportOptions, setExportOptions] = useState<ExportOptions>(DEFAULT_EXPORT_OPTIONS);
@@ -1018,6 +1020,8 @@ export default function Home() {
   });
   const [providerKeyMessage, setProviderKeyMessage] = useState("");
   const [lockedFrameSets, setLockedFrameSets] = useState<Record<string, LockedFrameSet>>({});
+  const [idleVariantFrameSets, setIdleVariantFrameSets] = useState<Record<string, LockedFrameSet>>({});
+  const [activeIdleVariantId, setActiveIdleVariantId] = useState<string>("idle00");
   const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
   const [cachedGalleryOpen, setCachedGalleryOpen] = useState(false);
   const [recentImagesOpen, setRecentImagesOpen] = useState(false);
@@ -1670,6 +1674,44 @@ export default function Home() {
     });
   }, []);
 
+  const alignExtractedFrameSet = useCallback(async (frames: Frame[]) => {
+    const visible = frames.filter((frame) => frame.contentBounds && frame.contentBounds.width > 0 && frame.contentBounds.height > 0);
+    if (visible.length < 2) return frames;
+    const targetCenterX = visible.reduce((sum, frame) => sum + frame.contentBounds.x + frame.contentBounds.width / 2, 0) / visible.length;
+    const targetBottomY = Math.max(...visible.map((frame) => frame.contentBounds.y + frame.contentBounds.height));
+
+    return Promise.all(frames.map((frame) => new Promise<Frame>((resolve) => {
+      const bounds = frame.contentBounds;
+      if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
+        resolve(frame);
+        return;
+      }
+      const dx = Math.round(targetCenterX - (bounds.x + bounds.width / 2));
+      const dy = Math.round(targetBottomY - (bounds.y + bounds.height));
+      if (dx === 0 && dy === 0) {
+        resolve(frame);
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = frame.width || img.width;
+        canvas.height = frame.height || img.height;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) {
+          resolve(frame);
+          return;
+        }
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, dx, dy);
+        const contentBounds = getContentBounds(ctx, canvas.width, canvas.height);
+        resolve({ ...frame, dataUrl: canvas.toDataURL("image/png"), contentBounds });
+      };
+      img.onerror = () => resolve(frame);
+      img.src = frame.dataUrl;
+    })));
+  }, []);
+
   useEffect(() => {
     if (isoAttackDownBgUrl) autoExtractFrames(isoAttackDownBgUrl, setIsoAttackDownFrames, setIsoAttackDownDimensions);
   }, [isoAttackDownBgUrl, autoExtractFrames]);
@@ -1906,7 +1948,7 @@ export default function Home() {
       .catch(() => setCostEstimate(null));
   }, [gameMode, imageProvider, imageModel, gptImageQuality, isoGeneratedCount]);
 
-  const cacheImage = async (imageUrl: string, spriteId: string, stage: "generated" | "background-removed") => {
+  const cacheImage = async (imageUrl: string, spriteId: string, stage: "generated" | "background-removed" | "background-removed-raw") => {
     try {
       const response = await fetch("/api/cache", {
         method: "POST",
@@ -2031,6 +2073,27 @@ export default function Home() {
           if (y > 0) queue.push(pixelIndex - width);
           if (y < height - 1) queue.push(pixelIndex + width);
         }
+        for (let pixelIndex = 0; pixelIndex < width * height; pixelIndex += 1) {
+          const offset = pixelIndex * 4;
+          const alpha = data[offset + 3];
+          if (alpha < 42) {
+            data[offset + 3] = 0;
+            continue;
+          }
+          const dr = data[offset] - matteColor.r;
+          const dg = data[offset + 1] - matteColor.g;
+          const db = data[offset + 2] - matteColor.b;
+          const matteDistance = Math.sqrt(dr * dr + dg * dg + db * db);
+          if (matteDistance < 52 && alpha < 235) {
+            data[offset + 3] = 0;
+            continue;
+          }
+          if (alpha > 0 && matteDistance < 105) {
+            data[offset] = Math.max(0, Math.min(255, data[offset] + (data[offset] - matteColor.r) * 0.2));
+            data[offset + 1] = Math.max(0, Math.min(255, data[offset + 1] + (data[offset + 1] - matteColor.g) * 0.2));
+            data[offset + 2] = Math.max(0, Math.min(255, data[offset + 2] + (data[offset + 2] - matteColor.b) * 0.2));
+          }
+        }
         ctx.putImageData(imageData, 0, 0);
         resolve({ imageUrl: canvas.toDataURL("image/png"), width, height });
       };
@@ -2054,12 +2117,20 @@ export default function Home() {
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || `Failed to cut out ${label}`);
-    const cachedUrl = await cacheImage(result.imageUrl, spriteId, "background-removed");
+    const cachedRawUrl = await cacheImage(result.imageUrl, spriteId, "background-removed-raw");
+    let cleaned = { imageUrl: cachedRawUrl || result.imageUrl, width: result.width, height: result.height };
+    try {
+      cleaned = await removeMatteLocally(cachedRawUrl || result.imageUrl);
+      addPipelineLog("Local edge cleanup complete", "success", label);
+    } catch (error) {
+      addPipelineLog("Local edge cleanup skipped", "warn", error instanceof Error ? error.message : label);
+    }
+    const cachedUrl = await cacheImage(cleaned.imageUrl, spriteId, "background-removed");
     return {
-      imageUrl: cachedUrl || result.imageUrl,
+      imageUrl: cachedUrl || cleaned.imageUrl,
       cachedUrl,
-      width: result.width,
-      height: result.height,
+      width: cleaned.width,
+      height: cleaned.height,
     };
   };
 
@@ -2092,6 +2163,15 @@ export default function Home() {
     if (!completionAlertsEnabled) return;
     const id = Date.now();
     setCompletionNotice({ id, title, detail });
+    publishStudioActivity({
+      id: `sprite-complete-${id}`,
+      area: "sprite",
+      title,
+      detail,
+      state: "complete",
+      href: "/",
+      pulse: true,
+    });
     playCompletionSound();
     window.setTimeout(() => setCompletionNotice((current) => (current?.id === id ? null : current)), 2100);
   }, [completionAlertsEnabled, playCompletionSound]);
@@ -3828,7 +3908,6 @@ export default function Home() {
         }
         addPipelineLog("Selected cut-outs complete", "success", `${completed}/${selectedIds.length} selected`);
       }
-      setSelectedGenerationIds([]);
       setCompletedSteps((prev) => new Set([...Array.from(prev), 2]));
       setCurrentStep(3);
       if (budgetSource === "fal") refreshFalBilling();
@@ -4587,6 +4666,16 @@ export default function Home() {
         })),
       },
     ]));
+    const idleVariantSummary = Object.fromEntries(Object.entries(idleVariantFrameSets).map(([id, set]) => [
+      id,
+      {
+        lockedAt: set.lockedAt,
+        action: set.action,
+        label: set.label,
+        frameCount: set.frameCount,
+        playback: "random after 10-30 seconds of idle00, then return to idle00",
+      },
+    ]));
     const settings = {
       mode: gameMode,
       fps,
@@ -4619,6 +4708,7 @@ export default function Home() {
         appliesSandboxPlayerScale: true,
         appliesPlaytestActionScales: true,
         lockedFrameSets: lockedFrameSetSummary,
+        idleVariants: idleVariantSummary,
       },
       generation: {
         imageProvider,
@@ -5099,7 +5189,25 @@ export default function Home() {
       }));
   const activeSheetKey = selectedIsoSprite?.id || activeSheet;
   const activeFrames = lockedFrameSets[activeSheetKey]?.frames || activeSheetData.frames;
-  const visibleFrame = activeFrames[currentFrameIndex % Math.max(1, activeFrames.length)];
+  const idlePreviewFrames = activeSheet === "idle" && activeIdleVariantId !== "idle00" && idleVariantFrameSets[activeIdleVariantId]?.frames.length
+    ? idleVariantFrameSets[activeIdleVariantId].frames
+    : activeFrames;
+  const visibleFrame = idlePreviewFrames[currentFrameIndex % Math.max(1, idlePreviewFrames.length)];
+  const previewShouldFlip = Boolean(selectedIsoSprite?.flipX) !== (direction === "left");
+  useEffect(() => {
+    const variantIds = Object.keys(idleVariantFrameSets).filter((id) => id !== "idle00" && idleVariantFrameSets[id]?.frames.length);
+    if (activeSheet !== "idle" || !isPlaying || variantIds.length === 0) {
+      setActiveIdleVariantId("idle00");
+      return;
+    }
+    const delay = 10000 + Math.random() * 20000;
+    const timer = window.setTimeout(() => {
+      const nextVariant = variantIds[Math.floor(Math.random() * variantIds.length)];
+      setActiveIdleVariantId(nextVariant);
+      window.setTimeout(() => setActiveIdleVariantId("idle00"), Math.max(1800, (idleVariantFrameSets[nextVariant].frames.length / Math.max(1, fps)) * 2000));
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [activeSheet, isPlaying, idleVariantFrameSets, fps]);
   const activeSheetIndex = sheetPreviewItems.findIndex((item) => item.id === activeSheetKey);
   const selectSheetPreviewItem = (item: (typeof sheetPreviewItems)[number]) => {
     const sheet = item.action === "jump" ? "jump" : item.action === "attack" ? "attack" : item.action === "idle" ? "idle" : "walk";
@@ -5128,6 +5236,24 @@ export default function Home() {
       updateIsoGridSetting(selectedIsoSprite.id, (current) => ({ ...current, locked: true }));
     }
     navigateSheet(1);
+  };
+  const saveIdleVariant = () => {
+    if (activeSheet !== "idle" || activeFrames.length === 0) return;
+    const nextIndex = Object.keys(idleVariantFrameSets).filter((id) => id !== "idle00").length + 1;
+    const id = `idle${String(nextIndex).padStart(2, "0")}`;
+    const item = sheetPreviewItems.find((candidate) => candidate.id === activeSheetKey);
+    setIdleVariantFrameSets((prev) => ({
+      ...prev,
+      [id]: {
+        frames: activeFrames,
+        lockedAt: new Date().toISOString(),
+        action: "idle",
+        label: `${item?.label || "Idle"} variant ${id}`,
+        frameCount: activeFrames.length,
+      },
+    }));
+    addPipelineLog("Idle variant saved", "success", id);
+    showCompletionNotice("Idle Variant Saved", `${id} added to the random idle pool`);
   };
   const getPreviewStatus = (item: (typeof sheetPreviewItems)[number], src?: string | null) => {
     if (src) return "ready";
@@ -5197,16 +5323,21 @@ export default function Home() {
   const selectAllGenerations = () => {
     replaceGenerationSelection(sheetPreviewItems.map((item) => item.id));
   };
-  const appendRegenGuidance = (reason: string) => {
+  const regenReasonActive = (reason: string) => {
+    const guidance = REGEN_REASON_GUIDANCE[reason] || reason;
+    return regeneratePromptEnhancement.includes(guidance);
+  };
+  const toggleRegenGuidance = (reason: string) => {
     const guidance = REGEN_REASON_GUIDANCE[reason] || reason;
     setRegeneratePromptEnhancement((prev) => {
-      const trimmed = prev.trim();
-      if (trimmed.includes(guidance)) return prev;
+      const lines = prev.split("\n").map((line) => line.trim()).filter(Boolean);
+      if (lines.includes(guidance)) return lines.filter((line) => line !== guidance).join("\n");
+      const trimmed = lines.join("\n");
       return trimmed ? `${trimmed}\n${guidance}` : guidance;
     });
   };
   const applyRegenReason = (reason: string) => {
-    appendRegenGuidance(reason);
+    toggleRegenGuidance(reason);
     const ids = selectedGenerationIds.length ? selectedGenerationIds : [currentRegenTargetId];
     ids.forEach((id) => updateSheetReview(id, "needs-regen", reason));
   };
@@ -5263,6 +5394,7 @@ export default function Home() {
     const cols = sideData?.gridCols || isoGrid?.cols || item.cols || 2;
     const rows = sideData?.gridRows || isoGrid?.rows || item.rows || 2;
     const extracted = await extractFramesFromUrl(src, cols, rows);
+    extracted.frames = await alignExtractedFrameSet(extracted.frames);
     setFramesForSheet(id, extracted.frames, { width: extracted.width, height: extracted.height });
     return { id, count: extracted.frames.length, frames: extracted.frames };
   };
@@ -5384,13 +5516,24 @@ export default function Home() {
   const nextPipelineAction = !characterSourceImageUrl
     ? "Generate character"
     : readySheetCount < requiredSheetCount
-    ? "Generate sprite sheets"
+    ? `Generate ${sheetPreviewItems.find((item) => !(item.bgRemovedUrl || item.url))?.action || "sprite"} sheets`
     : cutoutCount < requiredSheetCount
     ? "Remove backgrounds"
     : totalFrames === 0
     ? "Review slices"
     : "Open sandbox";
   const exportReady = completedSteps.has(6) && totalFrames > 0;
+  useEffect(() => {
+    publishStudioActivity({
+      id: "sprite-active-run",
+      area: "sprite",
+      title: pipelineBusy ? nextPipelineAction : "Sprite workbench idle",
+      detail: pipelineBusy ? pipelineSummary : `${readySheetCount}/${requiredSheetCount} sheets ready`,
+      state: pipelineBusy ? "running" : readySheetCount || totalFrames ? "info" : "complete",
+      href: "/",
+      pulse: false,
+    });
+  }, [pipelineBusy, nextPipelineAction, pipelineSummary, readySheetCount, requiredSheetCount, totalFrames]);
   const pipelineProgressItems: Array<{
     label: string;
     stageId: ProcessStageId;
@@ -5778,50 +5921,55 @@ export default function Home() {
           </div>
         )}
         <div className="char-candidates">
-          {characterCandidates.map((candidate, index) => (
-            <div
-              key={`${candidate.styleId}-${candidate.imageUrl}`}
-              className={`candidate ${characterImageUrl === candidate.imageUrl ? "chosen" : ""}`}
-            >
-              <button
-                className="candidate-preview-btn"
-                title={`Inspect ${candidate.styleLabel}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setCandidatePreviewIndex(index);
-                }}
-              >
-                <Eye size={14} />
-              </button>
-              <button
-                className="candidate-main"
-                onClick={() => {
-                  setVisualStyleId(candidate.styleId);
-                  useCharacterCandidate(candidate);
-                }}
-              >
-                <img src={candidate.imageUrl} alt={candidate.styleLabel} />
-                <span className="candidate-meta">
-                  <b>{candidate.styleLabel}</b>
-                  <span>
-                    {candidate.width || 1024}x{candidate.height || 1024}
-                    {modelSupportsQuality && characterGenerationSize !== "1024" ? ` . requested ${characterGenerationSize}` : ""}
-                  </span>
-                </span>
-              </button>
-              <button className="candidate-remove" title="remove from candidate gallery" onClick={() => removeStyleCandidate(candidate.styleId)}>x</button>
-            </div>
-          ))}
-          {characterCandidates.length === 0 && allCandidateStyles.filter((style) => selectedVisualStyleIds.includes(style.id)).slice(0, 6).map((style) => {
-            const src = styleExampleSrc(style.id);
+          {selectedVisualStyleIds.map((styleId) => {
+            const style = allCandidateStyles.find((item) => item.id === styleId);
+            const candidate = characterCandidates.find((item) => item.styleId === styleId);
+            const candidateIndex = candidate ? characterCandidates.findIndex((item) => item === candidate) : -1;
+            const src = styleExampleSrc(styleId);
+            if (candidate) {
+              return (
+                <div
+                  key={`${candidate.styleId}-${candidate.imageUrl}`}
+                  className={`candidate ${characterImageUrl === candidate.imageUrl ? "chosen" : ""}`}
+                >
+                  <button
+                    className="candidate-preview-btn"
+                    title={`Inspect ${candidate.styleLabel}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setCandidatePreviewIndex(candidateIndex);
+                    }}
+                  >
+                    <Eye size={14} />
+                  </button>
+                  <button
+                    className="candidate-main"
+                    onClick={() => {
+                      setVisualStyleId(candidate.styleId);
+                      useCharacterCandidate(candidate);
+                    }}
+                  >
+                    <img src={candidate.imageUrl} alt={candidate.styleLabel} />
+                    <span className="candidate-meta">
+                      <b>{candidate.styleLabel}</b>
+                      <span>
+                        {candidate.width || 1024}x{candidate.height || 1024}
+                        {modelSupportsQuality && characterGenerationSize !== "1024" ? ` . requested ${characterGenerationSize}` : ""}
+                      </span>
+                    </span>
+                  </button>
+                  <button className="candidate-remove" title="remove from candidate gallery" onClick={() => removeStyleCandidate(candidate.styleId)}>x</button>
+                </div>
+              );
+            }
             return (
-              <div key={style.id} className="candidate placeholder">
+              <div key={styleId} className="candidate placeholder">
                 {src ? <img src={src} alt="" /> : <div className="custom-candidate-preview">{customVisualStyle.trim() || "Custom style prompt required"}</div>}
                 <span className="candidate-meta">
-                  <b>{style.id === "custom" ? "Custom Style" : style.label}</b>
-                  <span>{style.id === "custom" && !customVisualStyle.trim() ? "needs prompt" : "queued"}</span>
+                  <b>{styleId === "custom" ? "Custom Style" : style?.label || styleId}</b>
+                  <span>{styleId === "custom" && !customVisualStyle.trim() ? "needs prompt" : isGeneratingCharacter ? "queued" : "ready to generate"}</span>
                 </span>
-                <button className="candidate-remove" title="remove from candidate gallery" onClick={() => removeStyleCandidate(style.id)}>x</button>
+                <button className="candidate-remove" title="remove from candidate gallery" onClick={() => removeStyleCandidate(styleId)}>x</button>
               </div>
             );
           })}
@@ -5908,7 +6056,14 @@ export default function Home() {
           <div className="button-row">
             <div className="regen-reason-grid queue-reasons">
               {REGEN_REASONS.slice(0, 9).map((reason) => (
-                <button key={reason} className="btn ghost mini" onClick={() => applyRegenReason(reason)}>{reason}</button>
+                <button
+                  key={reason}
+                  className={`btn ghost mini regen-reason ${regenReasonActive(reason) ? "on" : ""}`}
+                  onClick={() => applyRegenReason(reason)}
+                  title={`${reason}: toggles this regen instruction.\n\n${REGEN_REASON_GUIDANCE[reason] || reason}`}
+                >
+                  {reason}
+                </button>
               ))}
             </div>
             <input
@@ -5936,6 +6091,7 @@ export default function Home() {
           <button className="btn ghost mini" onClick={() => selectGenerationAction("walk")}>Select all walk</button>
           <button className="btn ghost mini" onClick={() => selectGenerationAction("jump")}>Select all jump</button>
           <button className="btn ghost mini" onClick={() => selectGenerationAction("attack")}>Select all attack</button>
+          <button className="btn ghost mini" onClick={() => selectGenerationAction("idle")}>Select all idle</button>
           <button className="btn ghost mini" onClick={selectAllGenerations}>Select all</button>
           <button className="btn ghost mini" onClick={() => replaceGenerationSelection([])}>Clear selection</button>
         </div>
@@ -6053,6 +6209,7 @@ export default function Home() {
             <div className="sheet-lock-actions">
               <button className="btn ghost mini" title="Previous sheet" onClick={() => navigateSheet(-1)}>{"<"}</button>
               <button className="btn primary mini" onClick={lockInActiveGrid}>Lock In!</button>
+              {activeSheet === "idle" && <button className="btn ghost mini" onClick={saveIdleVariant} disabled={!activeFrames.length}>Save idle variant</button>}
               <button className="btn ghost mini" title="Next sheet" onClick={() => navigateSheet(1)}>{">"}</button>
             </div>
           </div>
@@ -6064,9 +6221,9 @@ export default function Home() {
             <span className="mono">frame {String((currentFrameIndex % Math.max(1, activeFrames.length)) + 1).padStart(2, "0")}/{String(Math.max(1, activeFrames.length || activeSheetData.gridCols * activeSheetData.gridRows)).padStart(2, "0")}</span>
           </div>
           <div className="frames-preview-canvas">
-            <span className="preview-readout">{String(fps).padStart(2, "0")}fps . {activeSheet}</span>
+            <span className="preview-readout">{String(fps).padStart(2, "0")}fps . {activeSheet === "idle" ? activeIdleVariantId : activeSheet}</span>
             {visibleFrame ? (
-              <img className="preview-sprite" src={visibleFrame.dataUrl} alt="" style={{ transform: direction === "left" ? "scaleX(-1)" : undefined }} />
+              <img className="preview-sprite" src={visibleFrame.dataUrl} alt="" style={{ transform: previewShouldFlip ? "scaleX(-1)" : undefined }} />
             ) : (
               <div className="preview-placeholder"><Package size={24} /><span>No extracted frame yet</span></div>
             )}
@@ -6258,7 +6415,16 @@ export default function Home() {
               <h3>Color, image, and mood</h3>
               <span className="sub">Controls only the sandbox backdrop and background generation prompt.</span>
             </div>
-            <div className="palette-row">
+            <div className="button-row background-actions-row">
+              <button className={`btn day-night-toggle ${sandboxColorSettings.night ? "night-on" : "day-on"}`} onClick={() => setSandboxColorSettings((prev) => ({ ...prev, night: !prev.night }))}>
+                {sandboxColorSettings.night ? "Nighttime On" : "Daytime On"}
+              </button>
+              <button className="btn ghost" onClick={() => setBackgroundPickerOpen(true)}><ImageIcon size={14} />Select background</button>
+              <button className="btn ghost" onClick={() => customBackgroundFileInputRef.current?.click()}><Upload size={14} />Upload background</button>
+              <button className="btn ghost" onClick={clearSandboxBackgroundImage}><RotateCcw size={14} />Clear image</button>
+              <input ref={customBackgroundFileInputRef} type="file" accept="image/*" hidden onChange={(event) => handleCustomBackgroundUpload(event.target.files?.[0])} />
+            </div>
+            <div className="palette-row background-palette-row">
               {SANDBOX_BACKGROUND_SWATCHES.map((color) => (
                 <button
                   key={color}
@@ -6276,15 +6442,10 @@ export default function Home() {
                 {backgroundImageEnabled ? <ImageIcon size={14} /> : <Palette size={14} />}
                 <span>{backgroundImageEnabled ? "Image" : "Color"}</span>
               </button>
+              <div className="background-tone-inline">
+                {field("Background tone", slider(sandboxColorSettings.tone, -0.65, 0.65, 0.05, (value) => setSandboxColorSettings((prev) => ({ ...prev, tone: value })), ""))}
+              </div>
             </div>
-            <div className="button-row">
-              <button className={`btn ${sandboxColorSettings.night ? "primary" : "ghost"}`} onClick={() => setSandboxColorSettings((prev) => ({ ...prev, night: !prev.night }))}>{sandboxColorSettings.night ? "Night on" : "Day"}</button>
-              <button className="btn ghost" onClick={() => setBackgroundPickerOpen(true)}><ImageIcon size={14} />Select background</button>
-              <button className="btn ghost" onClick={() => customBackgroundFileInputRef.current?.click()}><Upload size={14} />Upload background</button>
-              <button className="btn ghost" onClick={clearSandboxBackgroundImage}><RotateCcw size={14} />Clear image</button>
-              <input ref={customBackgroundFileInputRef} type="file" accept="image/*" hidden onChange={(event) => handleCustomBackgroundUpload(event.target.files?.[0])} />
-            </div>
-            {field("Background tone", slider(sandboxColorSettings.tone, -0.65, 0.65, 0.05, (value) => setSandboxColorSettings((prev) => ({ ...prev, tone: value })), ""))}
             {field("Background prompt guidance", (
               <textarea
                 className="studio-textarea compact"
@@ -6302,7 +6463,8 @@ export default function Home() {
             <h3>Playback scale and shadow</h3>
             <span className="sub">Scale values can be included in export metadata; player scale stays play-area only.</span>
           </div>
-          <div className="adjust-grid">
+          <div className="adjust-grid tweak-group-grid">
+            <div className="tweak-group action-scale-group">
           {gameMode === "isometric" ? (
             <>
               {field("Walk down", slider(isometricScales.walkDown, 0.4, 2.5, 0.05, (value) => setIsometricScales((prev) => ({ ...prev, walkDown: value })), "x"))}
@@ -6312,8 +6474,6 @@ export default function Home() {
               {field("Attack down", slider(isometricScales.attackDown, 0.4, 2.5, 0.05, (value) => setIsometricScales((prev) => ({ ...prev, attackDown: value })), "x"))}
               {field("Attack up", slider(isometricScales.attackUp, 0.4, 2.5, 0.05, (value) => setIsometricScales((prev) => ({ ...prev, attackUp: value })), "x"))}
               {field("Attack side", slider(isometricScales.attackSide, 0.4, 2.5, 0.05, (value) => setIsometricScales((prev) => ({ ...prev, attackSide: value })), "x"))}
-              {field("Map scale", slider(isometricMapScale, 0.5, 3, 0.05, setIsometricMapScale, "x"))}
-              {field("Player scale", slider(sandboxPlayerScale, 0.5, 2.5, 0.05, setSandboxPlayerScale, "x"), "play area only")}
             </>
           ) : (
             <>
@@ -6321,17 +6481,31 @@ export default function Home() {
               {field("Jump scale", slider(sideScrollerScales.jump, 0.4, 2.5, 0.05, (value) => setSideScrollerScales((prev) => ({ ...prev, jump: value })), "x"))}
               {field("Attack scale", slider(sideScrollerScales.attack, 0.4, 2.5, 0.05, (value) => setSideScrollerScales((prev) => ({ ...prev, attack: value })), "x"))}
               {field("Idle scale", slider(sideScrollerScales.idle, 0.4, 2.5, 0.05, (value) => setSideScrollerScales((prev) => ({ ...prev, idle: value })), "x"))}
-              {field("Layer 1 offset", slider(customBgLayerOffsets[0], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [value, prev[1], prev[2]]), "px"))}
-              {field("Layer 2 offset", slider(customBgLayerOffsets[1], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [prev[0], value, prev[2]]), "px"))}
-              {field("Player scale", slider(sandboxPlayerScale, 0.5, 2.5, 0.05, setSandboxPlayerScale, "x"), "play area only")}
             </>
           )}
+            </div>
+            <div className="tweak-group world-scale-group">
+          {gameMode === "isometric" ? (
+            <>
+              {field("Map scale", slider(isometricMapScale, 0.5, 5, 0.05, setIsometricMapScale, "x"))}
+              {field("Player scale", slider(sandboxPlayerScale, 0.5, 5, 0.05, setSandboxPlayerScale, "x"), "play area only")}
+            </>
+          ) : (
+            <>
+              {field("Layer 1 offset", slider(customBgLayerOffsets[0], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [value, prev[1], prev[2]]), "px"))}
+              {field("Layer 2 offset", slider(customBgLayerOffsets[1], -200, 200, 1, (value) => setCustomBgLayerOffsets((prev) => [prev[0], value, prev[2]]), "px"))}
+              {field("Player scale", slider(sandboxPlayerScale, 0.5, 5, 0.05, setSandboxPlayerScale, "x"), "play area only")}
+            </>
+          )}
+            </div>
+            <div className="tweak-group shadow-scale-group">
           {field("Shadow width", slider(shadowSettings.width, 0.1, 1.6, 0.01, (value) => setShadowSettings((prev) => ({ ...prev, width: value })), "x"))}
           {field("Shadow height", slider(shadowSettings.height, 2, 34, 1, (value) => setShadowSettings((prev) => ({ ...prev, height: value })), "px"))}
           {field("Shadow scale", slider(shadowSettings.scale, 0.4, 2.2, 0.05, (value) => setShadowSettings((prev) => ({ ...prev, scale: value })), "x"))}
           {field("Shadow X", slider(shadowSettings.offsetX, -80, 80, 1, (value) => setShadowSettings((prev) => ({ ...prev, offsetX: value })), "px"))}
           {field("Shadow Y", slider(shadowSettings.offsetY, -50, 60, 1, (value) => setShadowSettings((prev) => ({ ...prev, offsetY: value })), "px"))}
           {field("Shadow opacity", slider(shadowSettings.opacity, 0, 0.8, 0.02, (value) => setShadowSettings((prev) => ({ ...prev, opacity: value })), ""))}
+            </div>
           </div>
         </section>
       </section>
@@ -6727,7 +6901,6 @@ export default function Home() {
           <span><b>next call</b>{costEstimate ? `~${formatCost(costEstimate.perImage)}` : "~$0.08"}</span>
         </div>
         <button className="btn ghost" onClick={() => setThemeOpen((open) => !open)}><Palette size={15} />Theme</button>
-        <button className="btn ghost" onClick={() => (settingsOpen ? saveAndCloseSettings() : openSettings())}><Settings size={15} />Settings</button>
         <button className="btn ghost" onClick={() => setExportModalOpen(true)}><Download size={15} />Export</button>
         {pipelineBusy && (
           <button className="btn danger" onClick={cancelActiveGeneration}>
@@ -6737,6 +6910,9 @@ export default function Home() {
         <button className="btn primary" onClick={runPipeline} disabled={pipelineBusy}>
           {pipelineBusy && <span className="phos-loader" />}
           <Play size={15} />{pipelineBusy ? "Running pipeline" : nextPipelineAction}
+        </button>
+        <button className="icon-btn topbar-settings-cog" onClick={() => (settingsOpen ? saveAndCloseSettings() : openSettings())} title="Settings">
+          <Settings size={17} />
         </button>
       </header>
 
@@ -6798,6 +6974,7 @@ export default function Home() {
             ))}
           </div>
         </section>
+        <SharedStudioStatus currentArea="sprite" />
       </aside>
 
       <section className="canvas">
@@ -6973,7 +7150,6 @@ export default function Home() {
                 ["filepaths", "Filepaths", FolderOpen],
                 ["preferences", "Preferences", Palette],
                 ["models", "Models", KeyRound],
-                ["flow", "Flow", Sparkles],
               ] as const).map(([id, label, Icon]) => (
                 <button key={id} className={settingsTab === id ? "on" : ""} onClick={() => setSettingsTab(id)}>
                   <Icon size={15} />
@@ -7086,42 +7262,6 @@ export default function Home() {
                   <p className="field-note">Runtime API keys are stored only in the running Next server process. They apply immediately and disappear when the server restarts.</p>
                 </section>
               )}
-
-              {settingsTab === "flow" && (
-                <section className="settings-section flow-settings">
-                  <h3><Sparkles size={16} /> Prompt and generation flow</h3>
-                  <div className="flow-lane">
-                    {["Concept", "Character", "Sheets", "Cut-outs", "Frames", "Sandbox", "Export"].map((label, index) => (
-                      <span key={label} title={index === 0 ? "User prompt and optional source image" : index === 1 ? "Provider image call creates candidates" : index === 2 ? "Locked character image steers movement sheets" : index === 3 ? "Background removal prepares clean sprite sheets" : index === 4 ? "Grid slices produce frame PNGs" : index === 5 ? "Playtest scale and shadow are view-only until export metadata" : "Normalized 512x512 frame packaging"}>
-                        {label}
-                        {index < 6 && <ChevronRight size={13} />}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="flow-card-grid">
-                    <article className="flow-card">
-                      <b>Character prompt</b>
-                      <p>Concept prompt, optional uploaded source note, selected visual styles, custom style text, style steering, and style reference image are merged into the character candidate request.</p>
-                      <em>Injection points: style steering applies to all candidates; custom style candidate becomes its own candidate prompt.</em>
-                    </article>
-                    <article className="flow-card">
-                      <b>Sprite prompt</b>
-                      <p>The locked character image is sent as the identity reference. Each sheet adds its action/direction label, selected style language, motion guidance, and attack modifier when relevant.</p>
-                      <em>References: character candidate image, optional style reference image, and per-run regen guidance.</em>
-                    </article>
-                    <article className="flow-card">
-                      <b>Regeneration</b>
-                      <p>Selected sheet cards rebuild only those prompts. Existing generated sheets remain in the gallery while each regenerated sheet updates its preview as soon as it returns.</p>
-                      <em>Injection points: selected regeneration guidance is appended after the base sheet prompt.</em>
-                    </article>
-                    <article className="flow-card">
-                      <b>Background and export</b>
-                      <p>Background generation uses the current game mode, background guidance, color/day-night choices, and the locked character context. Export normalizes frames and can include sandbox tweak metadata.</p>
-                      <em>Output path note comes from Filepaths; browser download still controls final placement.</em>
-                    </article>
-                  </div>
-                </section>
-              )}
             </div>
           </aside>
         </div>
@@ -7190,7 +7330,30 @@ export default function Home() {
                 <button className="icon-btn" onClick={() => setCandidatePreviewIndex(null)} title="Close preview"><X size={18} /></button>
               </div>
             </div>
-            <img src={candidatePreview.imageUrl} alt={`${candidatePreview.styleLabel} enlarged candidate`} />
+            <div
+              className="candidate-zoom-stage"
+              onMouseMove={(event) => {
+                const rect = event.currentTarget.getBoundingClientRect();
+                setCandidateLens({
+                  x: Math.max(0, Math.min(100, ((event.clientX - rect.left) / rect.width) * 100)),
+                  y: Math.max(0, Math.min(100, ((event.clientY - rect.top) / rect.height) * 100)),
+                });
+              }}
+              onMouseLeave={() => setCandidateLens(null)}
+            >
+              <img src={candidatePreview.imageUrl} alt={`${candidatePreview.styleLabel} enlarged candidate`} />
+              {candidateLens && (
+                <div
+                  className="candidate-magnifier"
+                  style={{
+                    left: `${candidateLens.x}%`,
+                    top: `${candidateLens.y}%`,
+                    backgroundImage: `url(${candidatePreview.imageUrl})`,
+                    backgroundPosition: `${candidateLens.x}% ${candidateLens.y}%`,
+                  }}
+                />
+              )}
+            </div>
           </aside>
         </div>
       )}
