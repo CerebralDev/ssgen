@@ -991,7 +991,7 @@ kbd {
 
 .console-top {
   display: grid;
-  grid-template-columns: minmax(160px, .6fr) minmax(260px, 1fr) auto auto;
+  grid-template-columns: minmax(160px, .6fr) minmax(260px, 1fr) auto auto auto;
   align-items: center;
   gap: 12px;
   margin-bottom: 12px;
@@ -1609,6 +1609,32 @@ kbd {
   transition: opacity .12s ease, color .12s ease, border-color .12s ease;
 }
 
+.candidate-preview-btn {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  color: var(--ink-0);
+  border: 1px solid color-mix(in oklch, var(--phos) 65%, var(--hair));
+  border-radius: var(--radius-sm);
+  background: var(--phos);
+  opacity: 0;
+  transition: opacity .12s ease, transform .12s ease;
+}
+
+.candidate:hover .candidate-preview-btn,
+.candidate-preview-btn:focus-visible {
+  opacity: 1;
+}
+
+.candidate-preview-btn:hover {
+  transform: translateY(-1px);
+}
+
 .candidate:hover .candidate-remove {
   opacity: 1;
 }
@@ -1773,6 +1799,11 @@ kbd {
   gap: 12px;
 }
 
+.sheet-queue-head > .button-row {
+  justify-content: flex-end;
+  max-width: min(940px, 72vw);
+}
+
 .sheet-queue-head h3 {
   margin: 2px 0 0;
   color: var(--fg-0);
@@ -1786,6 +1817,24 @@ kbd {
   font-size: 10px;
 }
 
+.queue-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  width: min(380px, 100%);
+}
+
+.queue-reasons .btn {
+  min-height: 24px;
+  padding-inline: 8px;
+}
+
+.sheet-selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .sheet-preview-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
@@ -1797,7 +1846,8 @@ kbd {
 .sheet-preview-card {
   position: relative;
   display: grid;
-  min-height: 116px;
+  grid-template-rows: 88px minmax(38px, auto);
+  min-height: 132px;
   overflow: hidden;
   border: 1px solid var(--hair);
   border-radius: var(--radius);
@@ -1811,8 +1861,8 @@ kbd {
 
 .sheet-select {
   position: absolute;
-  left: 8px;
-  bottom: 8px;
+  left: 7px;
+  top: 7px;
   z-index: 2;
   width: 18px;
   height: 18px;
@@ -1863,7 +1913,7 @@ kbd {
 
 .sheet-preview-card img {
   width: 100%;
-  height: 86px;
+  height: 88px;
   object-fit: contain;
   background: oklch(1 0 0 / .04);
   image-rendering: pixelated;
@@ -1873,7 +1923,7 @@ kbd {
 .preview-pending {
   display: grid;
   place-items: center;
-  min-height: 86px;
+  min-height: 88px;
   color: var(--fg-3);
   font-family: var(--font-mono);
   font-size: 10px;
@@ -1902,12 +1952,15 @@ kbd {
 
 .sheet-preview-meta {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 6px;
   min-width: 0;
-  padding: 5px 6px 5px 30px;
+  padding: 6px 8px 7px;
   color: var(--fg-3);
   font-size: 10px;
+  border-top: 1px solid var(--hair);
+  background: color-mix(in oklch, var(--ink-1) 80%, transparent);
 }
 
 .sheet-preview-meta b {
@@ -1924,14 +1977,32 @@ kbd {
 
 .sheet-goto {
   position: absolute;
-  right: 5px;
-  bottom: 24px;
-  padding: 3px 5px;
+  right: 7px;
+  top: 7px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 20px;
+  padding: 0;
   color: var(--ink-0);
   border-radius: var(--radius);
   background: var(--phos);
   font-size: 9px;
   font-weight: 700;
+}
+
+.candidate-lightbox {
+  width: min(78vw, 760px);
+}
+
+.candidate-lightbox > img {
+  display: block;
+  width: 100%;
+  max-height: 78vh;
+  object-fit: contain;
+  border: 1px solid var(--hair);
+  border-radius: var(--radius);
+  background: var(--ink-0);
 }
 
 .candidate-actions,
@@ -2170,6 +2241,12 @@ kbd {
   gap: 8px;
 }
 
+.frame-thumb-wrap {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
 .frame-thumb {
   position: relative;
   display: grid;
@@ -2204,6 +2281,30 @@ kbd {
   width: 28px;
   height: 28px;
   border: 1px dashed var(--hair-bright);
+}
+
+.frame-tools {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
+}
+
+.frame-tools .icon-btn.mini {
+  width: 100%;
+  height: 22px;
+  min-width: 0;
+  color: var(--fg-2);
+  font-size: 10px;
+}
+
+.frame-tools .icon-btn.danger {
+  color: #ff8d8d;
+  border-color: color-mix(in oklch, #ff8d8d 50%, var(--hair));
+}
+
+.frame-tools .icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .sandbox-stage {
@@ -2530,7 +2631,8 @@ kbd {
   font-size: 10.5px;
 }
 
-.statusbar span {
+.statusbar span,
+.statusbar .status-provider {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2538,6 +2640,29 @@ kbd {
   padding: 0 10px;
   border-right: 1px solid var(--hair);
   white-space: nowrap;
+}
+
+.statusbar .status-provider {
+  color: inherit;
+  border-top: 0;
+  border-bottom: 0;
+  border-left: 0;
+  background: transparent;
+  font: inherit;
+}
+
+.statusbar .status-provider.needs-key {
+  color: #f6c36a;
+  cursor: pointer;
+}
+
+.statusbar .status-provider.needs-key:hover {
+  color: var(--fg-0);
+  background: color-mix(in oklch, #f6c36a 13%, transparent);
+}
+
+.statusbar .status-provider.connected {
+  cursor: default;
 }
 
 .statusbar b {
@@ -2935,6 +3060,80 @@ kbd {
   margin: 0;
   color: var(--fg-3);
   font-size: 11px;
+}
+
+.field-note.warn,
+.pill.warn {
+  color: #f6c36a;
+}
+
+.frame-override-grid,
+.regen-reason-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.regen-reason-grid.queue-reasons {
+  display: flex;
+  grid-template-columns: none;
+}
+
+.mini-field {
+  display: grid;
+  grid-template-columns: 52px minmax(70px, 1fr);
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--fg-2);
+}
+
+.mini-field em {
+  grid-column: 1 / -1;
+  font-style: normal;
+  color: var(--fg-3);
+}
+
+.walk-review-banner,
+.review-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.walk-review-banner {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+}
+
+.walk-review-banner span {
+  color: var(--fg-2);
+}
+
+.walk-review-banner b,
+.review-pill.approved {
+  color: var(--phos);
+}
+
+.review-row {
+  padding: 0 8px 8px;
+}
+
+.review-pill {
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--fg-3);
+  text-transform: uppercase;
+}
+
+.review-pill.needs-regen,
+.review-pill.rejected {
+  color: #f6c36a;
 }
 
 .palette-row {

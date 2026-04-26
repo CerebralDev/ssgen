@@ -2,6 +2,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { generateImage, GenerationSize, AspectRatio } from "../../lib/generate-image";
 import { GptImageQuality, normalizeProviderSelection } from "../../lib/provider-config";
 import { getVisualStylePrompt } from "../../lib/visual-styles";
+import {
+  AnimationFrameCount,
+  MotionTopology,
+  SpriteAction,
+  buildBaseWalkPrompt,
+  buildIdentityReference,
+  buildSpritePrompt,
+  buildStyleReference,
+  buildWalkBaseReference,
+  getSheetSpecForFrameCount,
+  isIsoDirection,
+} from "../../lib/sprite-prompt-system";
 
 const WALK_SPRITE_PROMPT = `Create a 4-frame pixel art walk cycle sprite sheet of this character.
 
@@ -396,6 +408,40 @@ function mergeSteering(stylePrompt: string, steeringText: unknown): string {
   return `${stylePrompt}\n\nStyle steering (separate control): ${styleSteering}`;
 }
 
+function parseFrameCount(value: unknown): AnimationFrameCount {
+  return value === 4 || value === 6 || value === 8 ? value : 4;
+}
+
+function parseMotionTopology(value: unknown): MotionTopology {
+  const valid: MotionTopology[] = ["biped", "quadruped", "arachnid", "insectoid", "serpent", "flying", "floating", "mechanical", "abstract"];
+  return typeof value === "string" && valid.includes(value as MotionTopology) ? (value as MotionTopology) : "biped";
+}
+
+function actionFromSpriteType(type: SpriteType): SpriteAction {
+  if (type.startsWith("jump")) return "jump";
+  if (type.startsWith("attack")) return "attack";
+  if (type.startsWith("idle")) return "idle";
+  return "walk";
+}
+
+function directionFromSpriteType(type: SpriteType) {
+  if (type.includes("up-right")) return "NE";
+  if (type.includes("down-right")) return "SE";
+  if (type.includes("up")) return "N";
+  if (type.includes("down") || type === "idle-iso") return "S";
+  if (type.includes("side")) return "E";
+  return undefined;
+}
+
+function isIsometricSpriteType(type: SpriteType) {
+  return type.includes("-") && type !== "idle";
+}
+
+function styleMediumFromId(styleId: unknown) {
+  if (typeof styleId === "string" && styleId.startsWith("pixel-")) return "pixel-art";
+  return typeof styleId === "string" && styleId ? styleId : "custom";
+}
+
 export async function POST(request: NextRequest) {
   try {
     const {
@@ -418,6 +464,10 @@ export async function POST(request: NextRequest) {
       styleReferenceImageUrl,
       styleReferenceImageUrls,
       motionGuidanceEnabled,
+      frameCount: rawFrameCount,
+      motionTopology: rawMotionTopology,
+      spritePhase,
+      regenGuidance,
     } = await request.json();
 
     if (!characterImageUrl) {
@@ -438,14 +488,8 @@ export async function POST(request: NextRequest) {
         ? gptImageQuality
         : undefined;
     const spriteType = (type as SpriteType) || "walk";
-    const modelSpecificPrompt = model === "gpt-image-2" ? GPT_IMAGE_2_PROMPTS[spriteType] : undefined;
-    const basePrompt = customPrompt || modelSpecificPrompt || PROMPTS[spriteType] || PROMPTS.walk;
     const stylePrompt = mergeSteering(getVisualStylePrompt(visualStyleId, customVisualStyle), styleSteering);
     const generationSize = parseGenerationSize(rawGenerationSize);
-    const styleAppliedPrompt = `${basePrompt}
-
-Visual style requirements: ${stylePrompt}
-If any earlier wording conflicts with this selected visual style, the selected visual style wins. Keep all frames in this same style.`;
 
     const explicitMotionGuideOverride = typeof motionGuidanceEnabled === "boolean" ? motionGuidanceEnabled : undefined;
     const motionGuideText = typeof motionGuidance === "string" && motionGuidance.trim()
@@ -457,30 +501,61 @@ If any earlier wording conflicts with this selected visual style, the selected v
     const motionGuidanceText = explicitMotionGuideOverride === false
       ? ""
       : motionGuideText || legacyMotionText;
-    const movementGuidance = motionGuidanceText
-      ? `\n\nMotion guidance to apply across all frames: ${motionGuidanceText}`
-      : "";
 
-    const attackGuidance =
-      spriteType.startsWith("attack") &&
-      attackPromptModifier &&
-      typeof attackPromptModifier === "string" &&
-      attackPromptModifier.trim()
-        ? `\n\nAttack-specific guidance: Make the attack read clearly as ${attackPromptModifier.trim()}. Keep that attack idea consistent across all 4 frames and preserve the character's design.`
-        : "";
-    const prompt = `${styleAppliedPrompt}${movementGuidance}${attackGuidance}`;
-    const aspectRatio = ASPECT_RATIOS[spriteType] || ASPECT_RATIOS.walk;
-
-    // Build image_urls: character image + any reference images (e.g. attack-down for consistency)
     const styleReferenceInputs = normalizeImageUrlList([
       typeof styleReferenceImageUrl === "string" ? styleReferenceImageUrl : undefined,
       Array.isArray(styleReferenceImageUrls) ? styleReferenceImageUrls : undefined,
     ]);
-    const imageUrls = normalizeImageUrlList([
-      characterImageUrl,
-      referenceImageUrls,
-      styleReferenceInputs,
+    const action = actionFromSpriteType(spriteType);
+    const frameCount = parseFrameCount(rawFrameCount);
+    const motionTopology = parseMotionTopology(rawMotionTopology);
+    const sheet = getSheetSpecForFrameCount(action, frameCount);
+    const style = {
+      medium: styleMediumFromId(visualStyleId),
+      prompt: stylePrompt,
+      styleReferenceUrls: styleReferenceInputs,
+    };
+    const referenceUrls = normalizeImageUrlList([
+      Array.isArray(referenceImageUrls) ? referenceImageUrls : undefined,
     ]);
+    const regenCorrection = typeof regenGuidance === "string" && regenGuidance.trim()
+      ? regenGuidance.trim()
+      : typeof customPrompt === "string" && customPrompt.trim()
+      ? customPrompt.trim()
+      : undefined;
+    const promptOutput =
+      spritePhase === "base-walk" || action === "walk"
+        ? buildBaseWalkPrompt({
+            gameMode: isIsometricSpriteType(spriteType) ? "isometric" : "side-scroller",
+            direction: isIsoDirection(directionFromSpriteType(spriteType)) ? directionFromSpriteType(spriteType)! : "side-right",
+            frameCount,
+            motionTopology,
+            style,
+            identityImageUrl: characterImageUrl,
+            styleReferenceUrls: styleReferenceInputs,
+            userMotionGuidance: motionGuidanceText,
+            regenGuidance: regenCorrection,
+          })
+        : buildSpritePrompt({
+            gameMode: isIsometricSpriteType(spriteType) ? "isometric" : "side-scroller",
+            action,
+            direction: directionFromSpriteType(spriteType),
+            sideScrollerFacing: "right",
+            motionTopology,
+            style,
+            sheet,
+            references: [
+              buildIdentityReference(characterImageUrl),
+              ...referenceUrls.map((url) => buildWalkBaseReference(url)),
+              ...styleReferenceInputs.map((url) => buildStyleReference(url)),
+            ],
+            userMotionGuidance: motionGuidanceText,
+            attackPromptModifier: typeof attackPromptModifier === "string" ? attackPromptModifier : undefined,
+            regenGuidance: regenCorrection,
+          });
+    const prompt = promptOutput.prompt;
+    const imageUrls = promptOutput.imageUrls;
+    const aspectRatio = promptOutput.sheet.aspectRatio as AspectRatio;
 
     const startedAt = Date.now();
     const image = await generateImage({
@@ -499,6 +574,17 @@ If any earlier wording conflicts with this selected visual style, the selected v
       height: image.height,
       type: spriteType,
       elapsedMs: Date.now() - startedAt,
+      prompt,
+      referenceRoles: promptOutput.referenceRoles,
+      sheet: promptOutput.sheet,
+      frameCount: promptOutput.sheet.frameCount,
+      layout: promptOutput.sheet.layout,
+      cols: promptOutput.sheet.cols,
+      rows: promptOutput.sheet.rows,
+      aspectRatio,
+      playbackFps: promptOutput.sheet.playbackFps,
+      provider,
+      model,
     });
   } catch (error) {
     console.error("Error generating sprite sheet:", error);
